@@ -30,6 +30,12 @@ public sealed class GameProfile
     public EngineMode Mode { get; set; } = EngineMode.Release;
 
     /// <summary>
+    /// Timing options belong to this game only. Nullable solely to recognise an
+    /// older settings file, where these options were stored globally.
+    /// </summary>
+    public TimingOptions? Timing { get; set; }
+
+    /// <summary>
     /// Which key pairs apply to this game.
     ///
     /// Every game keeps its own list: a movement shooter and a driving game do
@@ -75,6 +81,18 @@ public sealed class AppSettings
     /// </summary>
     public bool StartWithWindows { get; set; }
 
+    /// <summary>
+    /// Global exceptions for Window input. A selected key, and any managed key
+    /// pressed while that selected modifier is held, stay on the native stream.
+    /// </summary>
+    public WindowInputOptions WindowInput { get; set; } = new();
+
+    /// <summary>
+    /// Legacy location for timing options. On load its values are copied into
+    /// profiles that predate per-profile timing settings; new profiles never use it.
+    /// </summary>
+    public TimingOptions? Timing { get; set; }
+
     public string SelectedProfileId { get; set; } = string.Empty;
 
     /// <summary>
@@ -96,6 +114,44 @@ public sealed class AppSettings
             }
         }
     }
+}
+
+public sealed class TimingOptions
+{
+    public bool Cadence { get; set; }
+    public bool Overlap { get; set; }
+    public bool Gap { get; set; }
+
+    // Gap: percentage of new presses that create an empty interval, then the
+    // inclusive minimum/maximum length of that interval.
+    public int GapChancePercent { get; set; } = 50;
+    public int GapDelayMinMs { get; set; } = 5;
+    public int GapDelayMaxMs { get; set; } = 15;
+
+    // Overlap: apply to each Nth eligible direction switch and retain the old
+    // direction for a random duration in this inclusive range.
+    public int OverlapEverySwitches { get; set; } = 5;
+    public int OverlapDelayMinMs { get; set; } = 15;
+    public int OverlapDelayMaxMs { get; set; } = 35;
+
+    public int CadenceDelayMinMs { get; set; } = 15;
+    public int CadenceDelayMaxMs { get; set; } = 30;
+
+    [JsonIgnore]
+    public bool AnyEnabled => Cadence || Overlap || Gap;
+}
+
+public sealed class WindowInputOptions
+{
+    public bool Tab { get; set; }
+    public bool CapsLock { get; set; }
+    public bool LShift { get; set; }
+    public bool RShift { get; set; }
+    public bool LCtrl { get; set; }
+    public bool RCtrl { get; set; }
+    public bool LAlt { get; set; }
+    public bool RAlt { get; set; }
+    public bool Win { get; set; }
 }
 
 public sealed record OpenAppInfo(string ProcessName, string? ExecutablePath, string? WindowTitle, bool IsRunning)
@@ -128,10 +184,11 @@ public enum EngineMode
     Hybrid,
 
     /// <summary>
-    /// The physical press is swallowed and replaced by an injected one, as in the
-    /// original null-movement implementation.
+    /// The physical press is swallowed and delivered to the selected game's window
+    /// as a window-message transition. This is useful for programs that consume
+    /// keyboard messages instead of the normal input stream.
     /// </summary>
-    Blocking,
+    Random,
 }
 
 /// <summary>
@@ -142,21 +199,22 @@ public static class EngineModes
 {
     public static string ToToken(EngineMode mode) => mode switch
     {
-        EngineMode.Blocking => "blocking",
+        EngineMode.Random => "window",
         EngineMode.Hybrid => "hybrid",
         _ => "release"
     };
 
     public static string ToLabel(EngineMode mode) => mode switch
     {
-        EngineMode.Blocking => "Blocking",
+        EngineMode.Random => "Window",
         EngineMode.Hybrid => "Hybrid",
         _ => "Release"
     };
 
     public static EngineMode Parse(string? token) => token?.Trim().ToLowerInvariant() switch
     {
-        "blocking" => EngineMode.Blocking,
+        // Preserve profiles created under either retired name.
+        "blocking" or "random" or "window" => EngineMode.Random,
         "compatibility" or "hybrid" => EngineMode.Hybrid,
         _ => EngineMode.Release
     };

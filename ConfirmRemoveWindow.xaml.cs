@@ -102,6 +102,13 @@ public partial class ConfirmRemoveWindow : Window
     /// </summary>
     private void Backdrop_MouseDown(object sender, MouseButtonEventArgs e)
     {
+        // The backdrop receives bubbled mouse events from its dialog too. Only its
+        // own dimmed area represents a click outside the dialog.
+        if (Dialog.IsMouseOver)
+        {
+            return;
+        }
+
         e.Handled = true;
 
         if (DialogResult is null)
@@ -112,9 +119,7 @@ public partial class ConfirmRemoveWindow : Window
 
     private void Header_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (e.ButtonState == MouseButtonState.Pressed)
-        {
-            DragMove();
-        }
+        // This is a fixed modal dialog, not a draggable window chrome.
+        e.Handled = true;
     }
 }

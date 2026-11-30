@@ -46,7 +46,7 @@ internal static class LayoutProbe
         Describe(report, window, "PairsPanel");
         Describe(report, window, "FirstKeyBox");
         Describe(report, window, "ModeReleaseSegment");
-        Describe(report, window, "ModeBlockingSegment");
+        Describe(report, window, "ModeRandomSegment");
         Describe(report, window, "RenameProfileButton");
         Describe(report, window, "SettingsNav");
 
@@ -60,7 +60,7 @@ internal static class LayoutProbe
             foreach (var name in new[]
                      {
                          "MasterSwitch", "MinimizeButton", "CloseButton", "PairsPanel",
-                         "ModeBlockingSegment", "RenameProfileButton"
+                         "ModeRandomSegment", "RenameProfileButton"
                      })
             {
                 if (window.FindName(name) is not FrameworkElement element || !element.IsVisible)
@@ -171,13 +171,13 @@ internal static class LayoutProbe
         // completion handler, so a fast second click could be overruled by the
         // first one finishing late.
         if (window.FindName("ModeReleaseSegment") is RadioButton release &&
-            window.FindName("ModeBlockingSegment") is RadioButton blocking &&
+            window.FindName("ModeRandomSegment") is RadioButton random &&
             window.FindName("SegmentBacking") is FrameworkElement backing)
         {
             for (var i = 0; i < 6; i++)
             {
                 release.IsChecked = true;
-                blocking.IsChecked = true;
+                random.IsChecked = true;
                 release.IsChecked = true;
             }
 
@@ -195,7 +195,7 @@ internal static class LayoutProbe
                 report.AppendLine();
                 report.AppendLine($"segment after rapid switch  backing centre={backingCentre:0.#} gear={releaseCentre:0.#}");
                 report.AppendLine($"segment aligned             {Math.Abs(backingCentre - releaseCentre) < 3}");
-                report.AppendLine($"segment text               release=\"{release.Content}\" blocking=\"{blocking.Content}\"");
+                report.AppendLine($"segment text               release=\"{release.Content}\" random=\"{random.Content}\"");
             }
         }
 

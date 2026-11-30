@@ -86,6 +86,14 @@
                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                  SelectionChanged="ProfileList_SelectionChanged"
                                  PreviewMouseLeftButtonUp="ProfileList_MouseUp">
+                            <!-- The stock ListBox template explicitly looks up this
+                                 GridView resource key, bypassing a normal implicit
+                                 ScrollViewer style. Supply it locally so the profile
+                                 list always gets the compact 5 px viewer. -->
+                            <ListBox.Resources>
+                                <Style x:Key="{x:Static GridView.GridViewScrollViewerStyleKey}"
+                                       TargetType="ScrollViewer" BasedOn="{StaticResource Viewer}" />
+                            </ListBox.Resources>
                             <ListBox.ItemTemplate>
                                 <DataTemplate>
                                     <Grid Background="Transparent" Height="28">
@@ -272,7 +280,11 @@
                                 <TextBlock x:Name="HeaderTitle" Style="{StaticResource TitleText}" />
                                 <TextBlock x:Name="HeaderProfile" Style="{StaticResource BodyText}"
                                            VerticalAlignment="Center" Margin="10,0,0,0"
-                                           TextTrimming="CharacterEllipsis" />
+                                           TextTrimming="CharacterEllipsis">
+                                    <TextBlock.RenderTransform>
+                                        <TranslateTransform Y="1" />
+                                    </TextBlock.RenderTransform>
+                                </TextBlock>
                             </StackPanel>
 
                             <Border x:Name="MasterSwitch" Grid.Column="1"
@@ -338,8 +350,8 @@
                                                        Margin="7,0" />
                                             <TextBox x:Name="SecondKeyBox" Style="{StaticResource KeyBox}" Width="74"
                                                      PreviewKeyDown="KeyCaptureBox_PreviewKeyDown" />
-                                            <Button x:Name="AddPairButton" Content="Add pair"
-                                                    Style="{StaticResource PrimaryButton}"
+                                            <Button x:Name="AddPairButton" Content="Add"
+                                                    Style="{StaticResource PrimaryButton}" Padding="12,0"
                                                     Click="AddPair_Click" Margin="12,0,0,0" />
                                             <Button x:Name="ClearPairButton" Content="Clear"
                                                     Style="{StaticResource SecondaryButton}"
@@ -353,29 +365,32 @@
                                 <StackPanel Grid.Column="1" VerticalAlignment="Bottom">
                                     <TextBlock Text="INPUT METHOD" Style="{StaticResource SectionLabel}"
                                                Margin="0,0,0,10" />
-                                    <!-- The white backing sits behind both segments and slides between them,
-                                         so the selection travels rather than jumping. -->
-                                    <Border x:Name="ModeTrough" Style="{StaticResource SegmentTrough}">
-                                        <Grid>
-                                            <Border x:Name="SegmentBacking" Background="{StaticResource WhiteBrush}"
-                                                    CornerRadius="{StaticResource ControlRadius}"
-                                                    HorizontalAlignment="Left" Width="0" IsHitTestVisible="False" />
+                                    <StackPanel Orientation="Horizontal">
+                                        <!-- The white backing sits behind the segments and slides between them,
+                                             so the selection travels rather than jumping. -->
+                                        <Border x:Name="ModeTrough" Style="{StaticResource SegmentTrough}">
+                                            <Grid>
+                                                <Border x:Name="SegmentBacking" Background="{StaticResource WhiteBrush}"
+                                                        CornerRadius="{StaticResource ControlRadius}"
+                                                        HorizontalAlignment="Left" Width="0" IsHitTestVisible="False" />
 
-                                            <StackPanel Orientation="Horizontal">
-                                                <RadioButton x:Name="ModeReleaseSegment" Content="Release"
-                                                             Style="{StaticResource SegmentToggle}"
-                                                             GroupName="InputMethod" Checked="ModeRelease_Click"
-                                                             ToolTip="Your keys always reach the game. Safest." />
-                                                <RadioButton x:Name="ModeHybridSegment" Content="Hybrid"
-                                                             Style="{StaticResource SegmentToggle}"
-                                                             GroupName="InputMethod" Checked="ModeHybrid_Click" />
-                                                <RadioButton x:Name="ModeBlockingSegment" Content="Blocking"
-                                                             Style="{StaticResource SegmentToggle}"
-                                                             GroupName="InputMethod" Checked="ModeBlocking_Click"
-                                                             ToolTip="Physical keys are replaced by injected ones." />
-                                            </StackPanel>
-                                        </Grid>
-                                    </Border>
+                                                <StackPanel Orientation="Horizontal">
+                                                    <RadioButton x:Name="ModeReleaseSegment" Content="Release"
+                                                                 Style="{StaticResource SegmentToggle}"
+                                                                 GroupName="InputMethod" Checked="ModeRelease_Click" />
+                                                    <RadioButton x:Name="ModeRandomSegment" Content="Window"
+                                                                 Style="{StaticResource SegmentToggle}"
+                                                                 GroupName="InputMethod" Checked="ModeRandom_Click" />
+                                                    <RadioButton x:Name="ModeHybridSegment" Content="Hybrid"
+                                                                 Style="{StaticResource SegmentToggle}"
+                                                                 GroupName="InputMethod" Checked="ModeHybrid_Click" />
+                                                </StackPanel>
+                                            </Grid>
+                                        </Border>
+                                        <Button x:Name="TimingButton" Content="Timing" Style="{StaticResource SecondaryButton}"
+                                                Margin="8,0,0,0" Padding="12,0"
+                                                Click="Timing_Click" />
+                                    </StackPanel>
                                 </StackPanel>
                             </Grid>
                         </Border>
@@ -497,7 +512,7 @@
                                     </StackPanel>
 
                                     <StackPanel Grid.Column="1">
-                                        <TextBlock Text="Path" Style="{StaticResource FieldLabel}" />
+                                        <TextBlock Text="PATH" Style="{StaticResource FieldLabel}" />
                                         <StackPanel Orientation="Horizontal">
                                             <!-- Read only: it shows what Browse chose. Typing a
                                                  path by hand was never supported. -->
@@ -553,6 +568,10 @@
                                          VirtualizingPanel.VirtualizationMode="Recycling"
                                          SelectionChanged="ProcessList_SelectionChanged"
                                          PreviewMouseLeftButtonDown="ProcessList_PreviewMouseLeftButtonDown">
+                                    <ListBox.Resources>
+                                        <Style x:Key="{x:Static GridView.GridViewScrollViewerStyleKey}"
+                                               TargetType="ScrollViewer" BasedOn="{StaticResource Viewer}" />
+                                    </ListBox.Resources>
                                     <ListBox.ItemTemplate>
                                         <DataTemplate>
                                             <Grid Height="24">

@@ -25,7 +25,7 @@ public sealed class SnapHookWorkerService(AppPaths paths) : IDisposable
     /// Every scan code the current configuration manages.
     ///
     /// Kept so the keys can be released from here if the worker is taken down
-    /// without unwinding: in blocking mode a key it injected would otherwise stay
+    /// without unwinding: in a stream-owning mode a key it injected would otherwise stay
     /// down in the system and the character would keep moving.
     /// </summary>
     private readonly List<int> _armedScanCodes = [];
@@ -159,6 +159,10 @@ public sealed class SnapHookWorkerService(AppPaths paths) : IDisposable
         var builder = new StringBuilder();
         profileCount = 0;
 
+        builder.Append("--window-passthrough \"")
+            .Append(BuildWindowPassthrough(settings.WindowInput))
+            .Append("\" ");
+
         foreach (var profile in settings.ActiveTargets())
         {
             var pairs = BuildPairs(profile.Presets);
@@ -175,6 +179,7 @@ public sealed class SnapHookWorkerService(AppPaths paths) : IDisposable
 
             // The method travels inside the profile, so every game keeps its own
             // regardless of what any other profile is set to.
+            var timing = profile.Timing ?? new TimingOptions();
             builder.Append("--profile \"")
                 .Append(profile.ProcessName)
                 .Append('|')
@@ -183,6 +188,8 @@ public sealed class SnapHookWorkerService(AppPaths paths) : IDisposable
                 .Append(EngineModes.ToToken(profile.Mode))
                 .Append('|')
                 .Append(pairs)
+                .Append('|')
+                .Append(BuildRandomTiming(timing))
                 .Append("\" ");
 
             profileCount++;
@@ -192,6 +199,36 @@ public sealed class SnapHookWorkerService(AppPaths paths) : IDisposable
 
         return builder.ToString().TrimEnd();
     }
+
+    /// <summary>
+    /// Compact profile-local timing payload. Boolean flags are written as 0/1,
+    /// then the numeric fields follow in the order used by <see cref="TimingOptions"/>.
+    /// A semicolon is safe inside a quoted --profile argument and cannot appear in
+    /// an executable path on Windows.
+    /// </summary>
+    private static string BuildRandomTiming(TimingOptions timing) => string.Join(';',
+        timing.Cadence ? "1" : "0",
+        timing.Overlap ? "1" : "0",
+        timing.Gap ? "1" : "0",
+        timing.GapChancePercent,
+        timing.GapDelayMinMs,
+        timing.GapDelayMaxMs,
+        timing.OverlapEverySwitches,
+        timing.OverlapDelayMinMs,
+        timing.OverlapDelayMaxMs,
+        timing.CadenceDelayMinMs,
+        timing.CadenceDelayMaxMs);
+
+    private static string BuildWindowPassthrough(WindowInputOptions options) => string.Join(';',
+        options.Tab ? "tab" : string.Empty,
+        options.CapsLock ? "capslock" : string.Empty,
+        options.LShift ? "lshift" : string.Empty,
+        options.RShift ? "rshift" : string.Empty,
+        options.LCtrl ? "lctrl" : string.Empty,
+        options.RCtrl ? "rctrl" : string.Empty,
+        options.LAlt ? "lalt" : string.Empty,
+        options.RAlt ? "ralt" : string.Empty,
+        options.Win ? "win" : string.Empty);
 
     private string BuildPairs(IEnumerable<KeyPairPreset> presets)
     {

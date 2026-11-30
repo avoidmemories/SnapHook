@@ -160,6 +160,13 @@ public partial class RenameWindow : Window
     /// </summary>
     private void Backdrop_MouseDown(object sender, MouseButtonEventArgs e)
     {
+        // Mouse events bubble up to the backdrop. A click on an unoccupied part of
+        // the dialog must therefore stay in the dialog rather than cancel it.
+        if (Dialog.IsMouseOver)
+        {
+            return;
+        }
+
         e.Handled = true;
 
         if (DialogResult is null)
@@ -170,9 +177,8 @@ public partial class RenameWindow : Window
 
     private void Header_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (e.ButtonState == MouseButtonState.Pressed)
-        {
-            DragMove();
-        }
+        // The header is part of a fixed modal dialog. Consume its click so it
+        // cannot reach the backdrop, but do not turn it into a draggable title bar.
+        e.Handled = true;
     }
 }

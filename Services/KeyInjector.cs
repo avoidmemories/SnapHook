@@ -6,7 +6,7 @@ namespace SnapHook.Services;
 /// Minimal key injection used by the interface side, for one job only: making
 /// sure no key is left logically held when the engine goes away.
 ///
-/// In blocking mode the engine owns the stream, so a press it injected would
+/// In a stream-owning mode the engine owns the stream, so a press it injected would
 /// stay down in the system after the worker process is gone, and the game would
 /// believe the key is still held. Releasing them from here before the process is
 /// killed closes that hole.

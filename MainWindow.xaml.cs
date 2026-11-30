@@ -71,11 +71,20 @@ public partial class MainWindow : Window
     private readonly SolidColorBrush _releaseLabelBrush =
         new((Color)ColorConverter.ConvertFromString("#8A8A8A"));
 
-    private readonly SolidColorBrush _blockingLabelBrush =
+    private readonly SolidColorBrush _randomLabelBrush =
         new((Color)ColorConverter.ConvertFromString("#8A8A8A"));
 
     private readonly SolidColorBrush _hybridLabelBrush =
         new((Color)ColorConverter.ConvertFromString("#8A8A8A"));
+
+    /// <summary>The last accent rendered on pair tiles, for a smooth transition.</summary>
+    private bool? _pairTimingAccentVisible;
+
+    /// <summary>Tracks whether Random AC was usable before the current redraw.</summary>
+    private bool? _randomAcButtonEnabled;
+
+    /// <summary>Owned by Random AC so its disabled-to-ready label can fade smoothly.</summary>
+    private readonly SolidColorBrush _randomAcForeground = new(Color.FromRgb(0x8A, 0x8A, 0x8A));
 
     /// <summary>Row whose highlight is parked while another page is showing.</summary>
     private ProfileRow? _suspendedSelection;
@@ -121,6 +130,7 @@ public partial class MainWindow : Window
         public MainWindow()
     {
         InitializeComponent();
+        TimingButton.Foreground = _randomAcForeground;
 
         _store = new SettingsStore(_paths);
         _worker = new SnapHookWorkerService(_paths);
@@ -170,7 +180,6 @@ public partial class MainWindow : Window
         // the switch is read.
         _startup.Migrate();
         StartWithWindowsToggle.IsChecked = _startup.IsEnabled();
-
         RefreshProfiles();
         SelectInitialProfile();
         // The page is chosen first, so the render guard below has a page to check against.
@@ -734,6 +743,7 @@ public partial class MainWindow : Window
             ProcessName = processName,
             ExecutablePath = _pendingProcess?.ExecutablePath,
             Mode = EngineMode.Release,
+            Timing = new TimingOptions(),
             Presets = NewProfileAutoToggle.IsChecked == true
                 ? [new KeyPairPreset("W", "S"), new KeyPairPreset("A", "D")]
                 : []
@@ -926,11 +936,11 @@ public partial class MainWindow : Window
             _ => e.Key
         };
 
-        // Tab is captured like any other key, exactly as ONEKEY did. Reserving it
-// for focus navigation made the key impossible to bind, which is the one
-// thing that was reported as missing. Moving between the boxes is handled by
-// the automatic jump below, so nothing is lost.
-        if (key is Key.Back or Key.Delete)
+        // Backspace remains a quick way to clear a capture field. Delete must
+        // be captured instead: it is a bindable key, and treating it as editing
+        // also made NumPad Decimal impossible to distinguish on some layouts.
+        // The dedicated Clear button still clears both fields at once.
+        if (key == Key.Back)
         {
             box.Clear();
             return;
@@ -1022,7 +1032,9 @@ public partial class MainWindow : Window
     {
         FirstKeyBox.Clear();
         SecondKeyBox.Clear();
-        FirstKeyBox.Focus();
+        // Clear should leave the composer neutral: retaining a caret in either
+        // capture box makes the next physical key look like an unintended pair.
+        Keyboard.ClearFocus();
     }
 
     private static bool IsSamePair(KeyPairPreset preset, string first, string second) =>
@@ -1133,6 +1145,9 @@ public partial class MainWindow : Window
         PairsPanel.Children.Clear();
 
         var pairs = CurrentPairs.ToList();
+        var timingAccentVisible = _selected?.Mode == EngineMode.Random && _selected.Timing?.AnyEnabled == true;
+        var priorTimingAccent = _pairTimingAccentVisible ?? timingAccentVisible;
+        _pairTimingAccentVisible = timingAccentVisible;
 
         // A pair needs a game to belong to. With none selected there is nowhere to put
         // it, and the composer is replaced by a notice saying so.
@@ -1177,7 +1192,7 @@ public partial class MainWindow : Window
 
         foreach (var pair in pairs)
         {
-            var chip = BuildPairChip(pair);
+            var chip = BuildPairChip(pair, priorTimingAccent);
             PairsPanel.Children.Add(chip);
             chips.Add(chip);
         }
@@ -1244,18 +1259,28 @@ public partial class MainWindow : Window
     /// Hover turns the tile red — outline, background tint and the cross together
     /// — which is the one place colour appears outside black and white.
     /// </summary>
-    private Border BuildPairChip(KeyPairPreset pair)
+    private Border BuildPairChip(KeyPairPreset pair, bool initialTimingAccent)
     {
         var normalBackground = Color.FromRgb(0x0D, 0x0D, 0x0D);
         var hoverBackground = Color.FromRgb(0x1A, 0x0F, 0x11);
-        var normalBorder = Color.FromRgb(0x26, 0x26, 0x26);
+        // Random AC affects only the window-message Random method.  Keep the
+        // ordinary outline for Release and Hybrid so the UI stays truthful.
+        var randomAcActive = _selected?.Mode == EngineMode.Random && _selected.Timing?.AnyEnabled == true;
+        var normalBorder = randomAcActive
+            ? Color.FromRgb(0xFF, 0x4A, 0x00)
+            : Color.FromRgb(0x26, 0x26, 0x26);
+        // Red is always the delete affordance.  It temporarily wins over the
+        // orange Random AC marker and the marker returns on mouse leave.
         var hoverBorder = Color.FromRgb(0xFF, 0x5E, 0x70);
 
         var danger = Color.FromRgb(0xFF, 0x5E, 0x70);
         var idleCross = Color.FromRgb(0x8A, 0x8A, 0x8A);
 
         var background = new SolidColorBrush(normalBackground);
-        var borderBrush = new SolidColorBrush(normalBorder);
+        var initialBorder = initialTimingAccent
+            ? Color.FromRgb(0xFF, 0x4A, 0x00)
+            : Color.FromRgb(0x26, 0x26, 0x26);
+        var borderBrush = new SolidColorBrush(initialBorder);
         var crossBrush = new SolidColorBrush(idleCross);
 
         // The content is composed from separate controls rather than a formatted
@@ -1359,6 +1384,14 @@ public partial class MainWindow : Window
         // Tiles are created after the window walk, so they attach their own press
         // feedback.
         Interaction.AttachPress(chip, 0.965);
+
+        // Pair tiles are recreated after a setting change.  Starting each new
+        // brush from the previous state preserves a visible fade instead of a
+        // one-frame jump from neutral to orange (or back).
+        if (initialBorder != normalBorder)
+        {
+            chip.Loaded += (_, _) => AnimateBrush(borderBrush, normalBorder, Motion.Normal);
+        }
 
         var removing = false;
 
@@ -1549,9 +1582,32 @@ public partial class MainWindow : Window
 
     private void ModeRelease_Click(object sender, RoutedEventArgs e) => SetMode(EngineMode.Release);
 
-    private void ModeBlocking_Click(object sender, RoutedEventArgs e) => SetMode(EngineMode.Blocking);
+    private void ModeRandom_Click(object sender, RoutedEventArgs e) => SetMode(EngineMode.Random);
 
     private void ModeHybrid_Click(object sender, RoutedEventArgs e) => SetMode(EngineMode.Hybrid);
+
+    private void Timing_Click(object sender, RoutedEventArgs e)
+    {
+        if (_selected?.Mode != EngineMode.Random)
+        {
+            return;
+        }
+
+        var dialog = new TimingWindow(_selected.Timing ??= new TimingOptions(), _ => ApplyTimingOptions()) { Owner = this };
+        dialog.CoverOwnerBeforeShow(this);
+
+        dialog.ShowDialog();
+    }
+
+    private void ApplyTimingOptions()
+    {
+        SaveSettings();
+        ApplySettings();
+        // The owner remains rendered behind the translucent dialog, so this
+        // starts the orange transition at the moment the switch changes.
+        RenderPairs();
+        RefreshRunningIndicators();
+    }
 
     /// <summary>
     /// Changes the input method of the selected game only. The choice belongs to
@@ -1582,6 +1638,8 @@ public partial class MainWindow : Window
         _selected.Mode = mode;
         SaveSettings();
         ApplySettings();
+        RenderPairs();
+        RefreshRunningIndicators();
         UpdateModeButtons();
         ShowToast($"{_selected.DisplayName}: {EngineModes.ToLabel(mode)}");
     }
@@ -1603,7 +1661,8 @@ public partial class MainWindow : Window
         var mode = _selected?.Mode ?? EngineMode.Release;
         ModeReleaseSegment.IsChecked = mode == EngineMode.Release;
         ModeHybridSegment.IsChecked = mode == EngineMode.Hybrid;
-        ModeBlockingSegment.IsChecked = mode == EngineMode.Blocking;
+        ModeRandomSegment.IsChecked = mode == EngineMode.Random;
+        UpdateTimingButton(mode == EngineMode.Random && _selected is not null);
 
         _updatingMode = false;
 
@@ -1634,6 +1693,60 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
+    /// Fades the unavailable Random AC button before disabling it.  Its normal
+    /// visual stays neutral; orange is reserved for active pair tiles.
+    /// </summary>
+    private void UpdateTimingButton(bool usable)
+    {
+        if (_randomAcButtonEnabled == usable)
+        {
+            return;
+        }
+
+        _randomAcButtonEnabled = usable;
+        var targetColor = usable
+            ? Color.FromRgb(0xFF, 0xFF, 0xFF)
+            : Color.FromRgb(0x8A, 0x8A, 0x8A);
+        var previousColor = _randomAcForeground.Color;
+        _randomAcForeground.BeginAnimation(SolidColorBrush.ColorProperty, null);
+        _randomAcForeground.Color = targetColor;
+
+        if (!Motion.ReduceMotion && previousColor != targetColor)
+        {
+            _randomAcForeground.BeginAnimation(SolidColorBrush.ColorProperty, new ColorAnimation
+            {
+                From = previousColor,
+                To = targetColor,
+                Duration = TimeSpan.FromMilliseconds(Motion.Move(Motion.Normal)),
+                EasingFunction = Motion.Ease(EasingMode.EaseInOut)
+            });
+        }
+
+        if (usable)
+        {
+            TimingButton.IsEnabled = true;
+            TimingButton.BeginAnimation(OpacityProperty, null);
+            TimingButton.Opacity = 0.4;
+            TimingButton.BeginAnimation(OpacityProperty, Motion.Value(1, Motion.Move(Motion.Normal), EasingMode.EaseOut));
+            return;
+        }
+
+        if (!TimingButton.IsEnabled)
+        {
+            return;
+        }
+
+        var fade = Motion.Value(0.4, Motion.Move(Motion.Normal), EasingMode.EaseOut);
+        fade.Completed += (_, _) =>
+        {
+            TimingButton.BeginAnimation(OpacityProperty, null);
+            TimingButton.Opacity = 1;
+            TimingButton.IsEnabled = false;
+        };
+        TimingButton.BeginAnimation(OpacityProperty, fade);
+    }
+
+    /// <summary>
     /// Fades each segment label between its resting and active colours.
     ///
     /// Both segments are animated, not just the two involved: a segment that is not
@@ -1648,8 +1761,8 @@ public partial class MainWindow : Window
         foreach (var (segment, brush, isActive) in new[]
                  {
                      (ModeReleaseSegment, _releaseLabelBrush, mode == EngineMode.Release),
+                      (ModeRandomSegment, _randomLabelBrush, mode == EngineMode.Random),
                      (ModeHybridSegment, _hybridLabelBrush, mode == EngineMode.Hybrid),
-                     (ModeBlockingSegment, _blockingLabelBrush, mode == EngineMode.Blocking)
                  })
         {
             var target = isActive ? active : resting;
@@ -1702,10 +1815,10 @@ public partial class MainWindow : Window
     /// </summary>
     private void UpdateSegmentBacking(bool animate = true)
     {
-        var target = ModeHybridSegment.IsChecked == true
+        var target = ModeRandomSegment.IsChecked == true
+            ? ModeRandomSegment
+            : ModeHybridSegment.IsChecked == true
                 ? ModeHybridSegment
-                : ModeBlockingSegment.IsChecked == true
-                    ? ModeBlockingSegment
                 : ModeReleaseSegment;
         if (target.ActualWidth <= 0 || SegmentBacking.Parent is not UIElement parent)
         {
@@ -1811,7 +1924,6 @@ public partial class MainWindow : Window
         SaveSettings();
     }
 
-
     /// <summary>
     /// Removes the selected game, from the bin button.
     ///
@@ -1880,6 +1992,11 @@ public partial class MainWindow : Window
         {
             if (FindDescendant<ScrollViewer>(list) is { } viewer)
             {
+                // A ListBox owns this viewer and a Windows theme is free to put
+                // its own scrollbar template inside it. Set the dimensions on
+                // the actual vertical bar as well as in XAML, so the Game
+                // Profiles bar is always visually 5 pixels wide.
+                ConstrainVerticalScrollBar(viewer);
                 Interaction.AttachSmoothWheel(list, viewer);
             }
         }
@@ -1915,6 +2032,25 @@ public partial class MainWindow : Window
         }
 
         return null;
+    }
+
+    private static void ConstrainVerticalScrollBar(DependencyObject root)
+    {
+        var count = VisualTreeHelper.GetChildrenCount(root);
+        for (var index = 0; index < count; index++)
+        {
+            var child = VisualTreeHelper.GetChild(root, index);
+            if (child is ScrollBar { Orientation: Orientation.Vertical } bar)
+            {
+                const double width = 5;
+                bar.Width = width;
+                bar.MinWidth = width;
+                bar.MaxWidth = width;
+                return;
+            }
+
+            ConstrainVerticalScrollBar(child);
+        }
     }
 
     /// <summary>
@@ -2430,8 +2566,9 @@ public partial class MainWindow : Window
     /// </summary>
     private sealed class ProfileRow : INotifyPropertyChanged
     {
-        private static readonly Brush RunningBrushValue = new SolidColorBrush(Color.FromRgb(0xFF, 0xFF, 0xFF));
-        private static readonly Brush StoppedBrush = new SolidColorBrush(Color.FromRgb(0x3F, 0x3F, 0x3F));
+        private static readonly Color RunningColor = Color.FromRgb(0xFF, 0xFF, 0xFF);
+        private static readonly Color TimingAccentColor = Color.FromRgb(0xFF, 0x4A, 0x00);
+        private static readonly Color StoppedColor = Color.FromRgb(0x3F, 0x3F, 0x3F);
 
         private readonly GameProfile _profile;
         private bool _isRunning;
@@ -2440,7 +2577,7 @@ public partial class MainWindow : Window
         {
             _profile = profile;
 
-            RunningBrush = StoppedBrush;
+            RunningBrush = new SolidColorBrush(StoppedColor);
             RunningHint = "Not running";
         }
 
@@ -2456,7 +2593,7 @@ public partial class MainWindow : Window
 
         public ImageSource? Icon { get; private set; }
 
-        public Brush RunningBrush { get; private set; }
+        public SolidColorBrush RunningBrush { get; }
 
         public string RunningHint { get; private set; }
 
@@ -2487,16 +2624,33 @@ public partial class MainWindow : Window
 
         private void SetRunning(bool running, string hint)
         {
-            if (_isRunning == running && RunningHint == hint)
+            var randomAcActive = _profile.Mode == EngineMode.Random && _profile.Timing?.AnyEnabled == true;
+            var color = running
+                ? randomAcActive ? TimingAccentColor : RunningColor
+                : StoppedColor;
+
+            if (_isRunning == running && RunningHint == hint && RunningBrush.Color == color)
             {
                 return;
             }
 
             _isRunning = running;
-            RunningBrush = running ? RunningBrushValue : StoppedBrush;
             RunningHint = hint;
 
-            Raise(nameof(RunningBrush));
+            var previous = RunningBrush.Color;
+            RunningBrush.BeginAnimation(SolidColorBrush.ColorProperty, null);
+            RunningBrush.Color = color;
+            if (!Motion.ReduceMotion && previous != color)
+            {
+                RunningBrush.BeginAnimation(SolidColorBrush.ColorProperty, new ColorAnimation
+                {
+                    From = previous,
+                    To = color,
+                    Duration = TimeSpan.FromMilliseconds(Motion.Move(Motion.Normal)),
+                    EasingFunction = Motion.Ease(EasingMode.EaseInOut)
+                });
+            }
+
             Raise(nameof(RunningHint));
             Raise(nameof(IsRunning));
         }

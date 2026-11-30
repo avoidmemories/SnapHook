@@ -115,10 +115,17 @@ public sealed class SettingsStore(AppPaths paths)
     {
         settings.Presets ??= [];
         settings.Profiles ??= [];
+        settings.WindowInput ??= new WindowInputOptions();
+        var defaultTiming = settings.Timing ?? new TimingOptions();
+        NormalizeTiming(defaultTiming);
 
         foreach (var profile in settings.Profiles)
         {
             profile.Presets ??= [];
+            // The former global values are copied once into profiles from older
+            // builds. Afterwards every game owns an independent timing setup.
+            profile.Timing ??= CopyTiming(defaultTiming);
+            NormalizeTiming(profile.Timing);
             if (string.IsNullOrWhiteSpace(profile.Id))
             {
                 profile.Id = Guid.NewGuid().ToString("N");
@@ -147,5 +154,48 @@ public sealed class SettingsStore(AppPaths paths)
                 profile.Mode = EngineMode.Release;
             }
         }
+
+        // It was only a migration source. Leaving it null makes the next save
+        // remove the obsolete shared block from settings.json.
     }
+
+    /// <summary>Clamps hand-edited values and preserves a valid inclusive range.</summary>
+    private static void NormalizeTiming(TimingOptions options)
+    {
+        options.GapChancePercent = Math.Clamp(options.GapChancePercent, 0, 100);
+        (options.GapDelayMinMs, options.GapDelayMaxMs) =
+            NormalizeRange(options.GapDelayMinMs, options.GapDelayMaxMs, 1, 250);
+        options.OverlapEverySwitches = Math.Clamp(options.OverlapEverySwitches, 1, 1_000);
+        (options.OverlapDelayMinMs, options.OverlapDelayMaxMs) =
+            NormalizeRange(options.OverlapDelayMinMs, options.OverlapDelayMaxMs, 1, 250);
+        (options.CadenceDelayMinMs, options.CadenceDelayMaxMs) =
+            NormalizeRange(options.CadenceDelayMinMs, options.CadenceDelayMaxMs, 1, 250);
+    }
+
+    private static (int Minimum, int Maximum) NormalizeRange(int minimum, int maximum, int lowerBound, int upperBound)
+    {
+        minimum = Math.Clamp(minimum, lowerBound, upperBound);
+        maximum = Math.Clamp(maximum, lowerBound, upperBound);
+        if (maximum < minimum)
+        {
+            maximum = minimum;
+        }
+
+        return (minimum, maximum);
+    }
+
+    private static TimingOptions CopyTiming(TimingOptions source) => new()
+    {
+        Cadence = source.Cadence,
+        Overlap = source.Overlap,
+        Gap = source.Gap,
+        GapChancePercent = source.GapChancePercent,
+        GapDelayMinMs = source.GapDelayMinMs,
+        GapDelayMaxMs = source.GapDelayMaxMs,
+        OverlapEverySwitches = source.OverlapEverySwitches,
+        OverlapDelayMinMs = source.OverlapDelayMinMs,
+        OverlapDelayMaxMs = source.OverlapDelayMaxMs,
+        CadenceDelayMinMs = source.CadenceDelayMinMs,
+        CadenceDelayMaxMs = source.CadenceDelayMaxMs
+    };
 }

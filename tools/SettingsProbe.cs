@@ -69,7 +69,7 @@ internal static class SettingsProbe
             "PageUp", "PageDown",
             "Q", "W", "E", "R", "A", "S", "D", "F", "1", "5", "0",
             "F1", "F5", "F12", "F24",
-            "NumPad0", "NumPad5", "NumPad9",
+            "NumPad0", "NumPad5", "NumPad9", "NumPadDecimal",
             "=", "-", ",", ".", "/", ";", "'", "[", "]", "\\", "`",
             "LShift", "RShift", "LCtrl", "RCtrl", "LAlt", "RAlt"
         ];

@@ -40,6 +40,7 @@
 #include <fcntl.h>
 #include <io.h>
 #include <functional>
+#include <random>
 #include <cwchar>
 #include <cwctype>
 #include <string>
@@ -128,16 +129,14 @@ constexpr ULONG_PTR kOwnTag = 0x4B4F4F4850414E53ULL;
 //              Nothing can break movement, because the native event still
 //              arrives.
 //
-//   Blocking — the physical press is swallowed and replaced by an injected one,
-//              as in the original null-movement implementation. It is the
-//              fallback for a game that does not react to the release-only model,
-//              at the cost of needing the game to accept injected input: if it
-//              does not, movement stops working entirely.
+//   Window   — the physical press is swallowed and replayed to the profile's
+//              foreground window as a keyboard message. This is for applications
+//              that consume window messages rather than the normal input stream.
 enum class EngineMode
 {
     Release,
     Hybrid,
-    Blocking
+    Random
 };
 
 
@@ -154,6 +153,13 @@ struct KeyState
     // Incremented for every real Raw Input event for this key. A deferred
     // Hybrid restore is valid only while this value remains unchanged.
     ULONGLONG rawInputVersion = 0;
+    // Advances for every physical transition handled by the Random stream.
+    // Deferred work carries this value so a stale delayed action cannot revive
+    // a key after it has already changed again.
+    ULONGLONG randomVersion = 0;
+    // Keeps a native shortcut key's matching key-up on the same delivery path
+    // when its configured modifier is released first.
+    bool windowPassthrough = false;
     WORD vk = 0;             // virtual key, learned from real events (layout-proof)
     WORD scan = 0;
     bool extended = false;
@@ -172,6 +178,20 @@ struct Profile
     std::unordered_set<WORD> managedScanCodes;
     std::unordered_map<WORD, std::vector<WORD>> opponents;
     std::unordered_map<WORD, KeyState> states;
+    ULONGLONG randomNextDue = 0;
+    unsigned int randomQueuedInputs = 0;
+    unsigned int randomBSwitches = 0;
+    bool randomA = false;
+    bool randomB = false;
+    bool randomC = false;
+    int gapChancePercent = 50;
+    int gapDelayMinMs = 5;
+    int gapDelayMaxMs = 15;
+    int overlapEverySwitches = 5;
+    int overlapDelayMinMs = 15;
+    int overlapDelayMaxMs = 35;
+    int cadenceDelayMinMs = 15;
+    int cadenceDelayMaxMs = 30;
 };
 
 // Hybrid deliberately restores a suppressed key after the current Raw Input
@@ -196,7 +216,9 @@ DWORD g_mainThreadId = 0;
 // contending for a lock.
 constexpr UINT kRefreshForegroundMessage = WM_APP + 41;
 constexpr UINT kReleaseAndQuitMessage = WM_APP + 42;
-constexpr UINT kRestoreBlockingMessage = WM_APP + 43;
+constexpr UINT kRestoreRandomMessage = WM_APP + 43;
+constexpr UINT kProbeForegroundMessage = WM_APP + 44;
+constexpr UINT_PTR kRandomTimerId = 0x5348;
 
 // Tick of the last event the hook saw, and how many it has seen in total.
 //
@@ -216,6 +238,27 @@ HWINEVENTHOOK g_foregroundHook = nullptr;
 
 std::vector<Profile> g_profiles;
 std::vector<PendingHybridRestore> g_pendingHybridRestores;
+enum class DeferredRandomKind
+{
+    PhysicalInput,
+    TargetTransition,
+    // A delayed Gap press must resolve the held set again when it fires.
+    GapPress
+};
+
+struct DeferredRandomWork
+{
+    DeferredRandomKind kind = DeferredRandomKind::PhysicalInput;
+    Profile* profile = nullptr;
+    WORD scanCode = 0;
+    WORD sourceScanCode = 0;
+    ULONGLONG version = 0;
+    ULONGLONG sourceVersion = 0;
+    bool down = false;
+    ULONGLONG due = 0;
+};
+
+std::vector<DeferredRandomWork> g_deferredRandomWork;
 // Reused by the message-owning thread. Keeping capacity after a macro burst
 // avoids an allocation for every keyboard event in normal gameplay.
 std::vector<BYTE> g_rawInputBuffer;
@@ -223,6 +266,22 @@ unsigned int g_hybridRawInputBatchDepth = 0;
 // The profile list is immutable after startup. Only the worker's message thread
 // selects an index and touches the corresponding KeyState objects.
 std::atomic<int> g_activeProfile{-1};
+HWND g_activeTargetWindow = nullptr;
+
+struct WindowPassthroughOptions
+{
+    bool tab = false;
+    bool capsLock = false;
+    bool lShift = false;
+    bool rShift = false;
+    bool lCtrl = false;
+    bool rCtrl = false;
+    bool lAlt = false;
+    bool rAlt = false;
+    bool win = false;
+};
+
+WindowPassthroughOptions g_windowPassthrough;
 
 // Hybrid profiles deliberately have no WH_KEYBOARD_LL hook while active.
 // This flag is message-thread-only, just like the hook itself.
@@ -232,9 +291,11 @@ bool g_keyboardHookWanted = false;
 // from the message thread and stop posting once shutdown begins.
 std::atomic<bool> g_shutdownRequested{false};
 std::atomic<bool> g_foregroundRefreshPosted{false};
+std::atomic<bool> g_foregroundProbePosted{false};
 bool g_stopping = false;
 
 void UpdateKeyboardHook();
+Profile* ActiveProfile();
 
 bool g_debug = false;
 
@@ -248,6 +309,7 @@ LARGE_INTEGER g_benchArrival{};
 FILE* g_log = nullptr;
 
 EngineMode g_mode = EngineMode::Release;
+std::mt19937 g_randomGenerator{std::random_device{}()};
 
 // Name of the event the interface signals to ask for a clean shutdown. Passed on
 // the command line so several workers never share one handle.
@@ -409,6 +471,11 @@ bool MatchesProfile(const std::wstring& imageName, const std::wstring& imagePath
 using SendInputFunction = UINT(WINAPI*)(UINT, LPINPUT, int);
 SendInputFunction g_sendInput = ::SendInput;
 
+// Kept indirect for the deterministic Random state-machine tests below. The
+// production path remains the normal Win32 PostMessageW call.
+using PostMessageFunction = BOOL(WINAPI*)(HWND, UINT, WPARAM, LPARAM);
+PostMessageFunction g_postMessage = ::PostMessageW;
+
 // Sends one synthetic event and reports whether Windows accepted it. This only
 // confirms delivery to the Windows input queue; a game may still choose not to
 // use injected input. The state machine must nevertheless not claim a change
@@ -470,6 +537,8 @@ bool IsPhysicallyDown(const KeyState& state)
     return (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
 
+bool SetTargetKeyState(KeyState& state, bool down);
+
 // Bring every managed key back to "what the game sees == what is really down".
 void ResyncStates(Profile& profile)
 {
@@ -478,7 +547,35 @@ void ResyncStates(Profile& profile)
     for (auto& entry : profile.states)
     {
         KeyState& state = entry.second;
+        if (state.vk == 0)
+        {
+            state.vk = VkFromScanCode(state.scan);
+        }
         state.held = IsPhysicallyDown(state);
+
+        if (profile.mode == EngineMode::Random)
+        {
+            // Random owns its stream through window messages. Using SendInput
+            // during activation creates a second delivery path for a held key.
+            if (state.held && !state.scriptDown)
+            {
+                if (SetTargetKeyState(state, true))
+                {
+                    changed = true;
+                    Log(L"random resync scan=%u -> down", state.scan);
+                }
+            }
+            else if (!state.held && state.scriptDown)
+            {
+                if (SetTargetKeyState(state, false))
+                {
+                    changed = true;
+                    Log(L"random resync scan=%u -> up", state.scan);
+                }
+            }
+
+            continue;
+        }
 
         if (state.held && !state.scriptDown)
         {
@@ -529,7 +626,13 @@ void ResetAll(Profile& profile)
         entry.second.scriptDown = false;
         entry.second.needsHybridFinalRelease = false;
         entry.second.rawInputVersion = 0;
+        entry.second.randomVersion = 0;
+        entry.second.windowPassthrough = false;
     }
+
+    profile.randomNextDue = 0;
+    profile.randomQueuedInputs = 0;
+    profile.randomBSwitches = 0;
 }
 
 // ------------------------------------------------------------------ engine
@@ -579,6 +682,36 @@ bool HasHeldOpponent(const Profile& profile, WORD scanCode)
 bool IsSuppressedRepeat(const Profile& profile, WORD scanCode, const KeyState& state, bool down)
 {
     return down && state.held && !state.scriptDown && HasHeldOpponent(profile, scanCode);
+}
+
+bool IsConfiguredWindowPassthrough(const KBDLLHOOKSTRUCT& data)
+{
+    switch (data.vkCode)
+    {
+    case VK_TAB: return g_windowPassthrough.tab;
+    case VK_CAPITAL: return g_windowPassthrough.capsLock;
+    case VK_LSHIFT: return g_windowPassthrough.lShift;
+    case VK_RSHIFT: return g_windowPassthrough.rShift;
+    case VK_LCONTROL: return g_windowPassthrough.lCtrl;
+    case VK_RCONTROL: return g_windowPassthrough.rCtrl;
+    case VK_LMENU: return g_windowPassthrough.lAlt;
+    case VK_RMENU: return g_windowPassthrough.rAlt;
+    case VK_LWIN:
+    case VK_RWIN: return g_windowPassthrough.win;
+    default: break;
+    }
+
+    // A checked modifier makes the complete shortcut native. The latch on the
+    // managed key keeps its physical key-up native even if the modifier has
+    // already been released by then.
+    return (g_windowPassthrough.lShift && (GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0) ||
+           (g_windowPassthrough.rShift && (GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0) ||
+           (g_windowPassthrough.lCtrl && (GetAsyncKeyState(VK_LCONTROL) & 0x8000) != 0) ||
+           (g_windowPassthrough.rCtrl && (GetAsyncKeyState(VK_RCONTROL) & 0x8000) != 0) ||
+           (g_windowPassthrough.lAlt && (GetAsyncKeyState(VK_LMENU) & 0x8000) != 0) ||
+           (g_windowPassthrough.rAlt && (GetAsyncKeyState(VK_RMENU) & 0x8000) != 0) ||
+           (g_windowPassthrough.win &&
+               ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 || (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0));
 }
 
 void HandleKey(Profile& profile, WORD scanCode, bool down)
@@ -867,18 +1000,241 @@ void HandleHybridKey(Profile& profile, WORD scanCode, bool down)
     }
 }
 
-// Delivery where the engine owns the stream: the physical press is held back and
-// replaced by an injected one, so the game only ever sees synthetic events.
-//
-// Used by Blocking and Both. In Both the value is that the opponent's physical
-// key is also gone from the system, so a game polling GetAsyncKeyState cannot
-// still see it held.
-void QueueBlockingRestore(const Profile& profile, WORD releasedScan);
+// Packs the keyboard bits that a window receives with a normal key message. The
+// event is still tied to the profile's active top-level window — never to a title
+// or a hard-coded application name.
+LPARAM MakeMessageKeyData(const KeyState& state, bool down)
+{
+    LPARAM data = 1 | (static_cast<LPARAM>(state.scan) << 16);
+    if (state.extended)
+    {
+        data |= static_cast<LPARAM>(1) << 24;
+    }
+    if (!down)
+    {
+        data |= (static_cast<LPARAM>(1) << 30) | (static_cast<LPARAM>(1) << 31);
+    }
+    return data;
+}
+
+bool TargetOwnsForeground()
+{
+    if (g_activeTargetWindow == nullptr || !IsWindow(g_activeTargetWindow))
+    {
+        return false;
+    }
+
+    const HWND foreground = GetForegroundWindow();
+    return foreground != nullptr &&
+           GetAncestor(foreground, GA_ROOT) == GetAncestor(g_activeTargetWindow, GA_ROOT);
+}
+
+// The Random delivery mode owns events for a managed pair. Replaying to the
+// target window keeps it independent of injected keyboard input and lets the
+// state machine choose the precise order of each opposing transition.
+bool PostTargetKey(const KeyState& state, bool down)
+{
+    if (g_activeTargetWindow == nullptr || !IsWindow(g_activeTargetWindow))
+    {
+        return false;
+    }
+
+    const UINT message = down ? WM_KEYDOWN : WM_KEYUP;
+    return g_postMessage(g_activeTargetWindow, message, state.vk,
+                         MakeMessageKeyData(state, down)) != FALSE;
+}
+
+bool SetTargetKeyState(KeyState& state, bool down)
+{
+    if (state.scriptDown == down)
+    {
+        return true;
+    }
+
+    if (!PostTargetKey(state, down))
+    {
+        Log(L"target post failed  scan=%u  transition=%s", state.scan, down ? L"down" : L"up");
+        return false;
+    }
+
+    state.scriptDown = down;
+    return true;
+}
+
+void ReleaseTargetKeys(Profile& profile)
+{
+    for (auto& entry : profile.states)
+    {
+        KeyState& state = entry.second;
+        if (state.scriptDown)
+        {
+            SetTargetKeyState(state, false);
+        }
+    }
+}
+
+void QueueRandomRestore(const Profile& profile, WORD releasedScan);
+HookAction HandleRandomDirect(Profile& profile, WORD scanCode, bool down);
+void ProcessDeferredRandomWork();
+
+int RandomBetween(int minimum, int maximum)
+{
+    return std::uniform_int_distribution<int>(minimum, maximum)(g_randomGenerator);
+}
+
+int ParseBoundedInteger(const wchar_t* text, int fallback, int minimum, int maximum)
+{
+    if (text == nullptr || *text == L'\0')
+    {
+        return fallback;
+    }
+
+    wchar_t* end = nullptr;
+    const long parsed = std::wcstol(text, &end, 10);
+    if (end == text || *end != L'\0')
+    {
+        return fallback;
+    }
+
+    const long bounded = std::clamp(parsed,
+                                    static_cast<long>(minimum),
+                                    static_cast<long>(maximum));
+    return static_cast<int>(bounded);
+}
+
+void NormalizeDelayRange(int& minimum, int& maximum)
+{
+    minimum = std::clamp(minimum, 1, 250);
+    maximum = std::clamp(maximum, 1, 250);
+    if (maximum < minimum)
+    {
+        maximum = minimum;
+    }
+}
+
+// Timing travels with its --profile payload, not as a process-wide option. This
+// lets different games use independent experiments even though one worker owns
+// all configured profiles.
+void ParseProfileTiming(Profile& profile, const std::wstring& timing)
+{
+    std::vector<std::wstring> fields;
+    size_t start = 0;
+    while (start <= timing.size())
+    {
+        const size_t separator = timing.find(L';', start);
+        fields.push_back(timing.substr(start, separator == std::wstring::npos ? std::wstring::npos : separator - start));
+        if (separator == std::wstring::npos)
+        {
+            break;
+        }
+        start = separator + 1;
+    }
+
+    // A missing or malformed extension simply leaves the stable defaults in
+    // place, which keeps old hand-written command lines valid.
+    if (fields.size() != 11)
+    {
+        return;
+    }
+
+    profile.randomA = fields[0] == L"1";
+    profile.randomB = fields[1] == L"1";
+    profile.randomC = fields[2] == L"1";
+    profile.gapChancePercent = ParseBoundedInteger(fields[3].c_str(), 50, 0, 100);
+    profile.gapDelayMinMs = ParseBoundedInteger(fields[4].c_str(), 5, 1, 250);
+    profile.gapDelayMaxMs = ParseBoundedInteger(fields[5].c_str(), 15, 1, 250);
+    profile.overlapEverySwitches = ParseBoundedInteger(fields[6].c_str(), 5, 1, 1'000);
+    profile.overlapDelayMinMs = ParseBoundedInteger(fields[7].c_str(), 15, 1, 250);
+    profile.overlapDelayMaxMs = ParseBoundedInteger(fields[8].c_str(), 35, 1, 250);
+    profile.cadenceDelayMinMs = ParseBoundedInteger(fields[9].c_str(), 15, 1, 250);
+    profile.cadenceDelayMaxMs = ParseBoundedInteger(fields[10].c_str(), 30, 1, 250);
+    NormalizeDelayRange(profile.gapDelayMinMs, profile.gapDelayMaxMs);
+    NormalizeDelayRange(profile.overlapDelayMinMs, profile.overlapDelayMaxMs);
+    NormalizeDelayRange(profile.cadenceDelayMinMs, profile.cadenceDelayMaxMs);
+}
+
+void ParseWindowPassthrough(const std::wstring& values)
+{
+    g_windowPassthrough = {};
+    size_t start = 0;
+    while (start <= values.size())
+    {
+        const size_t separator = values.find(L';', start);
+        const std::wstring value = values.substr(start, separator == std::wstring::npos
+            ? std::wstring::npos : separator - start);
+
+        if (EqualsIgnoreCase(value, L"tab")) g_windowPassthrough.tab = true;
+        else if (EqualsIgnoreCase(value, L"capslock")) g_windowPassthrough.capsLock = true;
+        else if (EqualsIgnoreCase(value, L"lshift")) g_windowPassthrough.lShift = true;
+        else if (EqualsIgnoreCase(value, L"rshift")) g_windowPassthrough.rShift = true;
+        else if (EqualsIgnoreCase(value, L"lctrl")) g_windowPassthrough.lCtrl = true;
+        else if (EqualsIgnoreCase(value, L"rctrl")) g_windowPassthrough.rCtrl = true;
+        else if (EqualsIgnoreCase(value, L"lalt")) g_windowPassthrough.lAlt = true;
+        else if (EqualsIgnoreCase(value, L"ralt")) g_windowPassthrough.rAlt = true;
+        else if (EqualsIgnoreCase(value, L"win")) g_windowPassthrough.win = true;
+
+        if (separator == std::wstring::npos)
+        {
+            break;
+        }
+        start = separator + 1;
+    }
+}
+
+void ArmDeferredRandomTimer(ULONGLONG due)
+{
+    if (g_rawInputWindow == nullptr)
+    {
+        return;
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    const UINT delay = static_cast<UINT>(std::max<ULONGLONG>(1, due > now ? due - now : 1));
+    SetTimer(g_rawInputWindow, kRandomTimerId, delay, nullptr);
+}
+
+void ScheduleTargetTransition(Profile& profile, WORD scanCode, bool down, int delay,
+                              WORD sourceScanCode = 0, ULONGLONG sourceVersion = 0)
+{
+    auto stateIt = profile.states.find(scanCode);
+    if (stateIt == profile.states.end())
+    {
+        return;
+    }
+
+    const ULONGLONG due = GetTickCount64() + delay;
+    g_deferredRandomWork.push_back({DeferredRandomKind::TargetTransition, &profile, scanCode,
+                                    sourceScanCode, stateIt->second.randomVersion, sourceVersion,
+                                    down, due});
+    ArmDeferredRandomTimer(due);
+}
+
+void ScheduleRandomInput(Profile& profile, WORD scanCode, bool down, ULONGLONG due)
+{
+    ++profile.randomQueuedInputs;
+    g_deferredRandomWork.push_back({DeferredRandomKind::PhysicalInput, &profile, scanCode,
+                                    0, 0, 0, down, due});
+    ArmDeferredRandomTimer(due);
+}
+
+void ScheduleGapPress(Profile& profile, WORD scanCode, int delay)
+{
+    auto stateIt = profile.states.find(scanCode);
+    if (stateIt == profile.states.end())
+    {
+        return;
+    }
+
+    const ULONGLONG due = GetTickCount64() + delay;
+    g_deferredRandomWork.push_back({DeferredRandomKind::GapPress, &profile, scanCode,
+                                    0, stateIt->second.randomVersion, 0, true, due});
+    ArmDeferredRandomTimer(due);
+}
 
 // Restores keys that lost to releasedScan while it was held. Keeping this as a
 // helper lets the rare physical-keyup fallback defer restoration until Windows
 // has delivered that native keyup.
-bool RestoreBlockingOpponents(Profile& profile, WORD releasedScan)
+bool RestoreRandomOpponents(Profile& profile, WORD releasedScan)
 {
     const auto opponentsIt = profile.opponents.find(releasedScan);
     if (opponentsIt == profile.opponents.end())
@@ -899,9 +1255,9 @@ bool RestoreBlockingOpponents(Profile& profile, WORD releasedScan)
         if (opponent.held && !opponent.scriptDown &&
             !HasHeldOpponent(profile, opponentScan))
         {
-            if (SetInjectedKeyState(opponent, true))
+            if (SetTargetKeyState(opponent, true))
             {
-                Log(L"blocking up   %u -> restore opponent %u", releasedScan, opponent.scan);
+                Log(L"random up   %u -> restore opponent %u", releasedScan, opponent.scan);
             }
             else
             {
@@ -913,7 +1269,7 @@ bool RestoreBlockingOpponents(Profile& profile, WORD releasedScan)
     return complete;
 }
 
-HookAction HandleBlocking(Profile& profile, WORD scanCode, bool down)
+HookAction HandleRandomDirect(Profile& profile, WORD scanCode, bool down)
 {
     auto stateIt = profile.states.find(scanCode);
     if (stateIt == profile.states.end())
@@ -937,7 +1293,7 @@ HookAction HandleBlocking(Profile& profile, WORD scanCode, bool down)
                 // A previous restoration was rejected. Retry it while the
                 // physical key is still held; if that also fails, let this
                 // real repeat through so the game cannot remain stuck up.
-                if (SetInjectedKeyState(state, true))
+                if (SetTargetKeyState(state, true))
                 {
                     return HookAction::Swallow;
                 }
@@ -950,6 +1306,40 @@ HookAction HandleBlocking(Profile& profile, WORD scanCode, bool down)
         }
 
         state.held = true;
+        ++state.randomVersion;
+
+        bool delayedGap = false;
+        if (profile.randomC)
+        {
+            delayedGap = profile.gapChancePercent != 0 &&
+                         RandomBetween(1, 100) <= profile.gapChancePercent;
+        }
+
+        if (delayedGap)
+        {
+            for (const WORD opponentScan : opponentsIt->second)
+            {
+                const auto opponentIt = profile.states.find(opponentScan);
+                if (opponentIt != profile.states.end() && opponentIt->second.held && opponentIt->second.scriptDown)
+                {
+                    SetTargetKeyState(opponentIt->second, false);
+                }
+            }
+
+            ScheduleGapPress(profile, scanCode,
+                             RandomBetween(profile.gapDelayMinMs, profile.gapDelayMaxMs));
+            Log(L"random gap  %u", state.scan);
+            return HookAction::Swallow;
+        }
+
+        // New direction first, then the old direction is released. This is the
+        // stream ordering used by this mode, and intentionally differs from the
+        // release-only model where the true keydown already reached the game.
+        if (!SetTargetKeyState(state, true))
+        {
+            state.scriptDown = true;
+            return HookAction::Pass;
+        }
 
         for (const WORD opponentScan : opponentsIt->second)
         {
@@ -962,23 +1352,24 @@ HookAction HandleBlocking(Profile& profile, WORD scanCode, bool down)
             KeyState& opponent = opponentIt->second;
             if (opponent.held && opponent.scriptDown)
             {
-                if (SetInjectedKeyState(opponent, false))
+                const bool stretchOverlap = profile.randomB &&
+                                            ++profile.randomBSwitches >= profile.overlapEverySwitches;
+                if (stretchOverlap)
                 {
-                    Log(L"blocking down %u -> release opponent %u", state.scan, opponent.scan);
+                    profile.randomBSwitches = 0;
+                    ScheduleTargetTransition(profile, opponentScan, false,
+                                             RandomBetween(profile.overlapDelayMinMs, profile.overlapDelayMaxMs),
+                                             scanCode, state.randomVersion);
+                }
+                else if (SetTargetKeyState(opponent, false))
+                {
+                    Log(L"random down %u -> release opponent %u", state.scan, opponent.scan);
                 }
             }
         }
 
-        if (SetInjectedKeyState(state, true))
-        {
-            Log(L"blocking down %u", state.scan);
-            return HookAction::Swallow;
-        }
-
-        // The injected replacement was rejected. Pass the original physical
-        // keydown instead and reflect that native delivery in the state.
-        state.scriptDown = true;
-        return HookAction::Pass;
+        Log(L"random down %u", state.scan);
+        return HookAction::Swallow;
     }
 
     if (!state.held)
@@ -987,33 +1378,166 @@ HookAction HandleBlocking(Profile& profile, WORD scanCode, bool down)
     }
 
     state.held = false;
+    ++state.randomVersion;
 
-    if (state.scriptDown)
+        if (state.scriptDown)
     {
-        if (SetInjectedKeyState(state, false))
+            if (SetTargetKeyState(state, false))
         {
-            Log(L"blocking up   %u", state.scan);
+                Log(L"random up   %u", state.scan);
         }
         else
         {
-            // The original physical keyup is now the only reliable release.
-            // Queue restoration after the hook has returned so it cannot be
-            // ordered ahead of that native keyup.
+                // The original physical keyup becomes the fallback when a target
+                // window disappeared while processing the event.
             state.scriptDown = false;
-            QueueBlockingRestore(profile, scanCode);
+                QueueRandomRestore(profile, scanCode);
             return HookAction::Pass;
         }
     }
 
-    if (!RestoreBlockingOpponents(profile, scanCode))
+    if (!RestoreRandomOpponents(profile, scanCode))
     {
-        // One deferred retry handles a transient SendInput rejection. If it is
-        // still rejected, the held key's next real repeat takes the fallback
-        // path above rather than leaving a silent stuck state.
-        QueueBlockingRestore(profile, scanCode);
+        QueueRandomRestore(profile, scanCode);
     }
 
     return HookAction::Swallow;
+}
+
+void ProcessDeferredRandomWork()
+{
+    if (g_rawInputWindow != nullptr)
+    {
+        KillTimer(g_rawInputWindow, kRandomTimerId);
+    }
+
+    // Detach the current batch before running it. Handling an overdue transition
+    // can legitimately create a Gap or Overlap transition; appending that
+    // transition to the same vector we are iterating invalidated references and
+    // then the final swap silently discarded it. New work now accumulates in a
+    // fresh queue and is retained for the next timer tick.
+    std::vector<DeferredRandomWork> pending;
+    pending.swap(g_deferredRandomWork);
+
+    const ULONGLONG now = GetTickCount64();
+    g_deferredRandomWork.reserve(pending.size() + 4);
+
+    for (const DeferredRandomWork& work : pending)
+    {
+        if (work.due > now)
+        {
+            g_deferredRandomWork.push_back(work);
+            continue;
+        }
+
+        if (work.profile == nullptr || work.profile != ActiveProfile() ||
+            work.profile->mode != EngineMode::Random)
+        {
+            continue;
+        }
+
+        auto stateIt = work.profile->states.find(work.scanCode);
+        if (stateIt == work.profile->states.end())
+        {
+            continue;
+        }
+
+        KeyState& state = stateIt->second;
+        if (work.kind == DeferredRandomKind::PhysicalInput)
+        {
+            if (work.profile->randomQueuedInputs != 0)
+            {
+                --work.profile->randomQueuedInputs;
+            }
+            HandleRandomDirect(*work.profile, work.scanCode, work.down);
+            continue;
+        }
+
+        if (state.randomVersion != work.version || !state.held)
+        {
+            continue;
+        }
+
+        if (work.sourceScanCode != 0)
+        {
+            const auto sourceIt = work.profile->states.find(work.sourceScanCode);
+            if (sourceIt == work.profile->states.end() ||
+                sourceIt->second.randomVersion != work.sourceVersion ||
+                !sourceIt->second.held)
+            {
+                continue;
+            }
+        }
+
+        if (work.kind == DeferredRandomKind::GapPress)
+        {
+            // A fast A/D/A sequence can make the opposite delayed Gap press
+            // fire first. Reconcile the held keys now, not only when this work
+            // was queued, so two delayed presses cannot remain down together.
+            const auto opponentsIt = work.profile->opponents.find(work.scanCode);
+            if (opponentsIt != work.profile->opponents.end())
+            {
+                for (const WORD opponentScan : opponentsIt->second)
+                {
+                    auto opponentIt = work.profile->states.find(opponentScan);
+                    if (opponentIt != work.profile->states.end() &&
+                        opponentIt->second.held && opponentIt->second.scriptDown)
+                    {
+                        SetTargetKeyState(opponentIt->second, false);
+                    }
+                }
+            }
+        }
+
+        SetTargetKeyState(state, work.down);
+    }
+
+    ULONGLONG nextDue = 0;
+    for (const DeferredRandomWork& work : g_deferredRandomWork)
+    {
+        if (nextDue == 0 || work.due < nextDue)
+        {
+            nextDue = work.due;
+        }
+    }
+
+    if (nextDue != 0)
+    {
+        ArmDeferredRandomTimer(nextDue);
+    }
+}
+
+HookAction HandleRandom(Profile& profile, WORD scanCode, bool down)
+{
+    // The foreground watcher may be one queued message behind a very fast
+    // Alt+Tab. Let that first physical event through instead of assigning it
+    // to the previously active game.
+    if (!TargetOwnsForeground())
+    {
+        return HookAction::Pass;
+    }
+
+    if (!profile.randomA)
+    {
+        return HandleRandomDirect(profile, scanCode, down);
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    if (profile.randomQueuedInputs != 0 || profile.randomNextDue > now)
+    {
+        const ULONGLONG due = now > profile.randomNextDue ? now : profile.randomNextDue;
+        profile.randomNextDue = due + RandomBetween(profile.cadenceDelayMinMs, profile.cadenceDelayMaxMs);
+        ScheduleRandomInput(profile, scanCode, down, due);
+        return HookAction::Swallow;
+    }
+
+    const HookAction action = HandleRandomDirect(profile, scanCode, down);
+    if (action == HookAction::Swallow)
+    {
+        profile.randomNextDue = now + RandomBetween(profile.cadenceDelayMinMs, profile.cadenceDelayMaxMs);
+    }
+
+    return action;
 }
 
 // ------------------------------------------------------------------ targets
@@ -1126,10 +1650,10 @@ std::thread g_shutdownWatchdogThread;
 std::thread g_foregroundPollThread;
 bool g_releasedEverything = false;
 
-// Runs from the state-owning message thread after a blocking keyup has either
+// Runs from the state-owning message thread after a Random keyup has either
 // completed or been allowed through natively. The profile is revalidated in
 // case focus changed between the hook callback and this queued work.
-void RetryBlockingRestoreOnMessageThread(int profileIndex, WORD releasedScan)
+void RetryRandomRestoreOnMessageThread(int profileIndex, WORD releasedScan)
 {
     if (g_stopping || profileIndex != g_activeProfile.load(std::memory_order_acquire))
     {
@@ -1137,7 +1661,7 @@ void RetryBlockingRestoreOnMessageThread(int profileIndex, WORD releasedScan)
     }
 
     Profile* profile = ActiveProfile();
-    if (profile == nullptr || profile->mode != EngineMode::Blocking)
+    if (profile == nullptr || profile->mode != EngineMode::Random)
     {
         return;
     }
@@ -1150,10 +1674,10 @@ void RetryBlockingRestoreOnMessageThread(int profileIndex, WORD releasedScan)
         return;
     }
 
-    RestoreBlockingOpponents(*profile, releasedScan);
+    RestoreRandomOpponents(*profile, releasedScan);
 }
 
-void QueueBlockingRestore(const Profile& profile, WORD releasedScan)
+void QueueRandomRestore(const Profile& profile, WORD releasedScan)
 {
     if (g_stopping || g_mainThreadId == 0)
     {
@@ -1168,16 +1692,17 @@ void QueueBlockingRestore(const Profile& profile, WORD releasedScan)
     }
 
     PostThreadMessageW(g_mainThreadId,
-                       kRestoreBlockingMessage,
+                       kRestoreRandomMessage,
                        static_cast<WPARAM>(profileIndex),
                        static_cast<LPARAM>(releasedScan));
 }
 
 EngineMode ParseModeName(const std::wstring& name)
 {
-    if (EqualsIgnoreCase(name, L"blocking"))
+    if (EqualsIgnoreCase(name, L"blocking") || EqualsIgnoreCase(name, L"random") ||
+        EqualsIgnoreCase(name, L"window"))
     {
-        return EngineMode::Blocking;
+        return EngineMode::Random;
     }
 
     if (EqualsIgnoreCase(name, L"compatibility") || EqualsIgnoreCase(name, L"hybrid"))
@@ -1192,7 +1717,7 @@ const wchar_t* ModeName(EngineMode mode)
 {
     switch (mode)
     {
-    case EngineMode::Blocking: return L"blocking";
+    case EngineMode::Random: return L"window";
     case EngineMode::Hybrid: return L"hybrid";
     default: return L"release";
     }
@@ -1234,7 +1759,7 @@ void LogForeground(const wchar_t* reason, const ForegroundInfo& info)
         info.imagePath.c_str());
 }
 
-void SwitchProfile(int next)
+void SwitchProfile(int next, HWND targetWindow = nullptr)
 {
     if (next < -1 || next >= static_cast<int>(g_profiles.size()))
     {
@@ -1243,6 +1768,22 @@ void SwitchProfile(int next)
 
     if (next == g_activeProfile.load(std::memory_order_relaxed))
     {
+        // A game may briefly foreground a secondary top-level window (an
+        // overlay, an internal dialog, or a renderer companion) while keeping
+        // the same executable profile active. Random owns its input stream by
+        // posting a matching down/up sequence to one receiver. Replacing that
+        // receiver midway through the sequence can leave the game believing a
+        // held key was never pressed. Keep the receiver chosen on entry until
+        // it is genuinely gone; a later real profile switch will choose a new
+        // one normally.
+        if (next < 0)
+        {
+            g_activeTargetWindow = nullptr;
+        }
+        else if (g_activeTargetWindow == nullptr || !IsWindow(g_activeTargetWindow))
+        {
+            g_activeTargetWindow = targetWindow;
+        }
         return;
     }
 
@@ -1250,11 +1791,22 @@ void SwitchProfile(int next)
     {
         // Leaving a game: hand back anything suppressed, then forget the state.
         // Raw Input and profile switching are dispatched on this same thread.
+        if (current->mode == EngineMode::Random)
+        {
+            ReleaseTargetKeys(*current);
+        }
         RestoreSuppressedKeys(*current);
         ResetAll(*current);
     }
 
+    g_deferredRandomWork.clear();
+    if (g_rawInputWindow != nullptr)
+    {
+        KillTimer(g_rawInputWindow, kRandomTimerId);
+    }
+
     g_activeProfile.store(next, std::memory_order_release);
+    g_activeTargetWindow = next >= 0 ? targetWindow : nullptr;
 
     if (Profile* entered = ActiveProfile())
     {
@@ -1276,7 +1828,7 @@ void SwitchProfile(int next)
     }
 
     // A Hybrid profile uses WM_INPUT and must not coexist with the
-    // global low-level hook. A normal release or blocking profile still needs
+    // global low-level hook. A normal release or Random profile still needs
     // that hook for repeat suppression or event replacement respectively.
     const Profile* active = ActiveProfile();
     g_keyboardHookWanted = active != nullptr && active->mode != EngineMode::Hybrid;
@@ -1292,7 +1844,11 @@ void ApplyForegroundRefreshOnMessageThread(int next, HWND observedRoot)
     const HWND currentRoot = foreground == nullptr ? nullptr : GetAncestor(foreground, GA_ROOT);
     if (currentRoot == observedRoot)
     {
-        SwitchProfile(next);
+        // Keep one stable top-level receiver for the whole session. A child
+        // focus window may change while a game opens chat or an overlay; if a
+        // down and its later up go to different windows, the game can lose the
+        // held state entirely.
+        SwitchProfile(next, observedRoot);
     }
     else if (!g_shutdownRequested.load(std::memory_order_acquire) &&
              g_foregroundRefreshEvent != nullptr)
@@ -1330,18 +1886,31 @@ void RequestForegroundRefresh()
     }
 }
 
-// Fires whenever the foreground window changes.
-//
-// This is the fast path. The polling loop below does the same work on a timer, so a
-// missed event is still caught within half a second.
+// Fires whenever the foreground window changes.  It posts a probe to the
+// state-owning thread immediately; only the fallback path below polls.
 void CALLBACK ForegroundEventProc(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD)
 {
-    // Do not inspect another process from this callback. Depending on how
-    // Windows dispatches the event, it may share the input message thread.
-    // Waking the dedicated poller keeps all potentially slow inspection away
-    // from Raw Input and the low-level hook.
-    if (!g_shutdownRequested.load(std::memory_order_acquire) &&
-        g_foregroundRefreshEvent != nullptr)
+    if (g_shutdownRequested.load(std::memory_order_acquire) || g_mainThreadId == 0)
+    {
+        return;
+    }
+
+    // Never inspect another process in a WinEvent callback. The probe itself
+    // runs a moment later in the worker's normal message queue, before the
+    // next key event can be processed.
+    bool expected = false;
+    if (g_foregroundProbePosted.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel, std::memory_order_acquire))
+    {
+        if (PostThreadMessageW(g_mainThreadId, kProbeForegroundMessage, 0, 0))
+        {
+            return;
+        }
+
+        g_foregroundProbePosted.store(false, std::memory_order_release);
+    }
+
+    if (g_foregroundRefreshEvent != nullptr)
     {
         SetEvent(g_foregroundRefreshEvent);
     }
@@ -1511,12 +2080,27 @@ LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
         return CallNextHookEx(g_hook, nCode, wParam, lParam);
     }
 
-    if (profile->mode == EngineMode::Blocking)
+    if (profile->mode == EngineMode::Random)
     {
+        if (state.windowPassthrough)
+        {
+            if (isUp)
+            {
+                state.windowPassthrough = false;
+            }
+            return CallNextHookEx(g_hook, nCode, wParam, lParam);
+        }
+
+        if (isDown && IsConfiguredWindowPassthrough(*data))
+        {
+            state.windowPassthrough = true;
+            return CallNextHookEx(g_hook, nCode, wParam, lParam);
+        }
+
         // The physical event never reaches the system; the engine supplies the
         // replacement instead. If Windows rejects that replacement, pass this
         // one physical event through rather than silently dropping a key.
-        if (HandleBlocking(*profile, key, isDown) == HookAction::Swallow)
+        if (HandleRandom(*profile, key, isDown) == HookAction::Swallow)
         {
             return 1;
         }
@@ -1692,6 +2276,12 @@ void DrainRawInputBuffer()
 
 LRESULT CALLBACK RawInputWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
 {
+    if (message == WM_TIMER && wParam == kRandomTimerId)
+    {
+        ProcessDeferredRandomWork();
+        return 0;
+    }
+
     if (message == WM_INPUT)
     {
         BeginHybridRawInputBatch();
@@ -1805,8 +2395,15 @@ void AddPair(Profile& profile, WORD firstScan, WORD secondScan)
     addOpponent(firstScan, secondScan);
     addOpponent(secondScan, firstScan);
 
-    profile.states[firstScan].scan = firstScan;
-    profile.states[secondScan].scan = secondScan;
+    auto initialiseState = [](KeyState& state, WORD key)
+    {
+        state.scan = static_cast<WORD>(key & ~kExtendedBit);
+        state.extended = (key & kExtendedBit) != 0 || IsExtendedScanCode(state.scan);
+        state.vk = VkFromScanCode(state.scan);
+    };
+
+    initialiseState(profile.states[firstScan], firstScan);
+    initialiseState(profile.states[secondScan], secondScan);
 }
 
 void ParsePairs(Profile& profile, const std::wstring& pairs)
@@ -1839,6 +2436,7 @@ void ParsePairs(Profile& profile, const std::wstring& pairs)
 // Three shapes are accepted, so existing settings and hand-written command lines
 // remain usable:
 //
+//   "TslGame|C:\\Games\\GTA5.exe|release|30:32,17:31|..." exact path + timing
 //   "TslGame|C:\\Games\\GTA5.exe|release|30:32,17:31"  exact executable path
 //   "TslGame|release|30:32,17:31"                       legacy name + method
 //   "TslGame|30:32,17:31"                               legacy name + default method
@@ -1895,6 +2493,15 @@ void ParseProfile(const std::wstring& argument)
         }
     }
 
+    // The optional fifth field is a profile-local Random AC payload. It comes
+    // after pairs so the older four-field wire shape remains fully accepted.
+    const size_t timingBar = rest.find(L'|');
+    if (timingBar != std::wstring::npos)
+    {
+        ParseProfileTiming(profile, rest.substr(timingBar + 1));
+        rest.resize(timingBar);
+    }
+
     ParsePairs(profile, rest);
 
     if (!profile.managedScanCodes.empty())
@@ -1907,9 +2514,8 @@ void ParseProfile(const std::wstring& argument)
 
 // Releases every key the engine could be holding.
 //
-// In blocking mode the engine owns the stream, so a key it injected stays down
-// in the system if the process simply disappears — the game would believe the
-// player is still holding it.
+// The worker can own part of an application's key stream, so every managed key
+// receives a final release before the process disappears.
 void ReleaseEverythingHeld()
 {
     if (g_releasedEverything)
@@ -1921,6 +2527,10 @@ void ReleaseEverythingHeld()
 
     if (Profile* profile = ActiveProfile())
     {
+        if (profile->mode == EngineMode::Random)
+        {
+            ReleaseTargetKeys(*profile);
+        }
         ResetAll(*profile);
     }
 
@@ -2017,6 +2627,26 @@ std::vector<CapturedInjection> g_capturedInjections;
 int g_testSendInputCalls = 0;
 int g_testFailOnSendInputCall = 0;
 
+struct CapturedTargetMessage
+{
+    WORD scan = 0;
+    bool down = false;
+};
+
+std::vector<CapturedTargetMessage> g_capturedTargetMessages;
+
+BOOL WINAPI CapturePostMessage(HWND, UINT message, WPARAM, LPARAM keyData)
+{
+    if (message == WM_KEYDOWN || message == WM_KEYUP)
+    {
+        g_capturedTargetMessages.push_back(
+            {static_cast<WORD>((static_cast<ULONG_PTR>(keyData) >> 16) & 0xFF),
+             message == WM_KEYDOWN});
+    }
+
+    return TRUE;
+}
+
 UINT WINAPI CaptureSendInput(UINT count, LPINPUT inputs, int)
 {
     ++g_testSendInputCalls;
@@ -2056,6 +2686,32 @@ public:
 
 private:
     SendInputFunction previous_;
+};
+
+class CapturedTargetMessageScope
+{
+public:
+    CapturedTargetMessageScope()
+        : previousPost_(g_postMessage), previousTarget_(g_activeTargetWindow)
+    {
+        g_capturedTargetMessages.clear();
+        g_postMessage = CapturePostMessage;
+        // PostTargetKey validates the receiver before it calls the transport.
+        // The desktop window is valid, while the capture transport ensures no
+        // real message is ever sent to it during a test.
+        g_activeTargetWindow = GetDesktopWindow();
+    }
+
+    ~CapturedTargetMessageScope()
+    {
+        g_postMessage = previousPost_;
+        g_activeTargetWindow = previousTarget_;
+        g_capturedTargetMessages.clear();
+    }
+
+private:
+    PostMessageFunction previousPost_;
+    HWND previousTarget_;
 };
 
 Profile MakeHybridTestProfile()
@@ -2327,6 +2983,133 @@ int RunHybridSelfTest(const std::wstring& logPath)
     }
 
     Log(L"hybrid selftest: %d failed", failures);
+    if (g_log != nullptr)
+    {
+        std::fclose(g_log);
+        g_log = nullptr;
+    }
+
+    return failures == 0 ? 0 : 1;
+}
+
+Profile MakeRandomTestProfile()
+{
+    Profile profile;
+    profile.target = L"selftest";
+    profile.mode = EngineMode::Random;
+    AddPair(profile, 0x1E, 0x20); // A and D
+    profile.states[0x1E].vk = 'A';
+    profile.states[0x20].vk = 'D';
+    return profile;
+}
+
+// Random owns both directions, so its delayed work needs independent coverage
+// from Release/Hybrid.  These checks do not use a real window or keyboard:
+// they capture the exact messages which would have gone to the game.
+int RunRandomSelfTest(const std::wstring& logPath)
+{
+    OpenLogFile(logPath, &g_log);
+    CapturedTargetMessageScope capture;
+
+    int failures = 0;
+    auto check = [&](const wchar_t* what, bool ok)
+    {
+        if (!ok)
+        {
+            ++failures;
+        }
+        Log(L"%s  %s", ok ? L"pass" : L"FAIL", what);
+    };
+
+    constexpr WORD keyA = 0x1E;
+    constexpr WORD keyD = 0x20;
+    std::vector<Profile> savedProfiles = std::move(g_profiles);
+    std::vector<DeferredRandomWork> savedWork = std::move(g_deferredRandomWork);
+    const int savedActive = g_activeProfile.load(std::memory_order_relaxed);
+    const std::mt19937 savedGenerator = g_randomGenerator;
+
+    auto resetProfile = [&]() -> Profile&
+    {
+        g_deferredRandomWork.clear();
+        g_capturedTargetMessages.clear();
+        g_profiles.clear();
+        g_profiles.push_back(MakeRandomTestProfile());
+        g_activeProfile.store(0, std::memory_order_release);
+        return g_profiles.front();
+    };
+
+    auto runDueWork = []()
+    {
+        for (DeferredRandomWork& work : g_deferredRandomWork)
+        {
+            work.due = 0;
+        }
+        ProcessDeferredRandomWork();
+    };
+
+    // With a 100% Gap, a rapid A then D must still end with only D delivered.
+    // This specifically protects the historical double-held regression.
+    {
+        Profile& profile = resetProfile();
+        profile.randomC = true;
+        profile.gapChancePercent = 100;
+        profile.gapDelayMinMs = profile.gapDelayMaxMs = 1;
+
+        HandleRandomDirect(profile, keyA, true);
+        HandleRandomDirect(profile, keyD, true);
+        runDueWork();
+
+        const KeyState& a = profile.states[keyA];
+        const KeyState& d = profile.states[keyD];
+        check(L"random gap rapid switch leaves only the latest direction down",
+              a.held && !a.scriptDown && d.held && d.scriptDown);
+        check(L"random gap rapid switch sends A down, A up, D down",
+              g_capturedTargetMessages.size() == 3 &&
+              g_capturedTargetMessages[0].scan == keyA && g_capturedTargetMessages[0].down &&
+              g_capturedTargetMessages[1].scan == keyA && !g_capturedTargetMessages[1].down &&
+              g_capturedTargetMessages[2].scan == keyD && g_capturedTargetMessages[2].down);
+    }
+
+    // A release occurring during the empty Gap interval invalidates the
+    // scheduled press. It must never revive a key the player already released.
+    {
+        Profile& profile = resetProfile();
+        profile.randomC = true;
+        profile.gapChancePercent = 100;
+        profile.gapDelayMinMs = profile.gapDelayMaxMs = 1;
+
+        HandleRandomDirect(profile, keyA, true);
+        HandleRandomDirect(profile, keyA, false);
+        runDueWork();
+
+        check(L"random gap cancels a press overtaken by its key-up",
+              !profile.states[keyA].held && !profile.states[keyA].scriptDown &&
+              g_capturedTargetMessages.empty());
+    }
+
+    // Overlap intentionally creates a temporary double-down, then its delayed
+    // release must remove only the old direction while both keys remain held.
+    {
+        Profile& profile = resetProfile();
+        profile.randomB = true;
+        profile.overlapEverySwitches = 1;
+        profile.overlapDelayMinMs = profile.overlapDelayMaxMs = 1;
+
+        HandleRandomDirect(profile, keyA, true);
+        HandleRandomDirect(profile, keyD, true);
+        const bool overlapIsTemporary = profile.states[keyA].scriptDown && profile.states[keyD].scriptDown;
+        runDueWork();
+
+        check(L"random overlap is temporary and releases the old direction",
+              overlapIsTemporary && !profile.states[keyA].scriptDown && profile.states[keyD].scriptDown);
+    }
+
+    g_deferredRandomWork = std::move(savedWork);
+    g_profiles = std::move(savedProfiles);
+    g_activeProfile.store(savedActive, std::memory_order_release);
+    g_randomGenerator = savedGenerator;
+
+    Log(L"random selftest: %d failed", failures);
     if (g_log != nullptr)
     {
         std::fclose(g_log);
@@ -2839,122 +3622,6 @@ int RunTargetSelfTest(const std::wstring& logPath)
     return failures == 0 ? 0 : 1;
 }
 
-// Verifies the blocking state machine, which lives in the hook rather than in
-// HandleKey, so it is exercised through the same helper the hook uses.
-int RunBlockingSelfTest(const std::wstring& logPath)
-{
-    OpenLogFile(logPath, &g_log);
-    CapturedSendInputScope capture;
-
-    Profile profile;
-    profile.target = L"selftest";
-    profile.mode = EngineMode::Blocking;
-    AddPair(profile, 0x1E, 0x20); // A and D
-
-    const WORD keyA = 0x1E;
-    const WORD keyD = 0x20;
-
-    profile.states[keyA].vk = 'A';
-    profile.states[keyD].vk = 'D';
-
-    auto show = [&](const wchar_t* stage)
-    {
-        const KeyState& a = profile.states[keyA];
-        const KeyState& d = profile.states[keyD];
-        Log(L"%-24s  A[held=%d seen=%d]  D[held=%d seen=%d]",
-            stage,
-            a.held ? 1 : 0, a.scriptDown ? 1 : 0,
-            d.held ? 1 : 0, d.scriptDown ? 1 : 0);
-    };
-
-    int failures = 0;
-    auto check = [&](const wchar_t* what, bool ok)
-    {
-        if (!ok)
-        {
-            ++failures;
-        }
-        Log(L"%s  %s", ok ? L"pass" : L"FAIL", what);
-    };
-
-    Log(L"blocking selftest start  pair A(30):D(32)");
-
-    // The hook path: both events are swallowed and replaced by injections, so
-    // "held" and "seen" move together.
-    HandleBlocking(profile, keyA, true);
-    show(L"press A");
-
-    HandleBlocking(profile, keyD, true);
-    show(L"press D (opposes A)");
-
-    HandleBlocking(profile, keyD, false);
-    show(L"release D");
-
-    HandleBlocking(profile, keyA, false);
-    show(L"release A");
-
-    // If Windows rejects the synthetic replacement for a first physical down,
-    // Blocking must let that genuine keydown through rather than lose it.
-    g_capturedInjections.clear();
-    g_testSendInputCalls = 0;
-    g_testFailOnSendInputCall = 1;
-    {
-        Profile failedDown = MakeHybridTestProfile();
-        failedDown.mode = EngineMode::Blocking;
-        const HookAction action = HandleBlocking(failedDown, keyA, true);
-        check(L"blocking passes a rejected replacement keydown",
-              action == HookAction::Pass &&
-              failedDown.states[keyA].held && failedDown.states[keyA].scriptDown &&
-              g_capturedInjections.empty());
-    }
-
-    // If an injected keyup is rejected, the corresponding native keyup is the
-    // fallback. The state must follow that native event and not remain stuck.
-    g_capturedInjections.clear();
-    g_testSendInputCalls = 0;
-    g_testFailOnSendInputCall = 0;
-    {
-        Profile failedUp = MakeHybridTestProfile();
-        failedUp.mode = EngineMode::Blocking;
-        HandleBlocking(failedUp, keyA, true);
-        g_testFailOnSendInputCall = g_testSendInputCalls + 1;
-        const HookAction action = HandleBlocking(failedUp, keyA, false);
-        check(L"blocking passes a rejected replacement keyup",
-              action == HookAction::Pass &&
-              !failedUp.states[keyA].held && !failedUp.states[keyA].scriptDown);
-    }
-
-    // A failed restoration is retried on the next physical repeat. The repeat
-    // remains swallowed only after its synthetic restoration succeeds.
-    g_capturedInjections.clear();
-    g_testSendInputCalls = 0;
-    g_testFailOnSendInputCall = 0;
-    {
-        Profile retry = MakeHybridTestProfile();
-        retry.mode = EngineMode::Blocking;
-        HandleBlocking(retry, keyD, true);
-        HandleBlocking(retry, keyA, true);
-        g_testFailOnSendInputCall = g_testSendInputCalls + 1;
-        const HookAction failedUpAction = HandleBlocking(retry, keyA, false);
-        g_testFailOnSendInputCall = 0;
-        const HookAction repeatAction = HandleBlocking(retry, keyD, true);
-
-        check(L"blocking repeat repairs a failed restore",
-              failedUpAction == HookAction::Pass &&
-              repeatAction == HookAction::Swallow && retry.states[keyD].scriptDown);
-    }
-
-    Log(L"blocking selftest: %d failed", failures);
-
-    if (g_log != nullptr)
-    {
-        std::fclose(g_log);
-        g_log = nullptr;
-    }
-
-    return failures == 0 ? 0 : 1;
-}
-
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
@@ -2985,13 +3652,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             // never silently retune a game that was configured explicitly.
             g_mode = ParseModeName(argv[++i]);
         }
+        else if (EqualsIgnoreCase(arg, L"--window-passthrough") && i + 1 < argc)
+        {
+            ParseWindowPassthrough(argv[++i]);
+        }
         else if (EqualsIgnoreCase(arg, L"--selftest") && i + 1 < argc)
         {
             return RunSelfTest(argv[++i]);
-        }
-        else if (EqualsIgnoreCase(arg, L"--selftest-blocking") && i + 1 < argc)
-        {
-            return RunBlockingSelfTest(argv[++i]);
         }
         else if (EqualsIgnoreCase(arg, L"--selftest-targets") && i + 1 < argc)
         {
@@ -3004,6 +3671,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         else if (EqualsIgnoreCase(arg, L"--selftest-hybrid") && i + 1 < argc)
         {
             return RunHybridSelfTest(argv[++i]);
+        }
+        else if (EqualsIgnoreCase(arg, L"--selftest-random") && i + 1 < argc)
+        {
+            return RunRandomSelfTest(argv[++i]);
         }
         else if (EqualsIgnoreCase(arg, L"--benchmark") && i + 1 < argc)
         {
@@ -3063,7 +3734,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         const ForegroundInfo startup = DescribeForeground();
         LogForeground(L"STARTUP", startup);
         Log(L"STARTUP    %zu profile(s) configured", g_profiles.size());
-        SwitchProfile(startup.matchIndex);
+        SwitchProfile(startup.matchIndex, startup.root);
     }
 
     g_foregroundHook = SetWinEventHook(
@@ -3096,6 +3767,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             continue;
         }
 
+        if (message.message == kProbeForegroundMessage)
+        {
+            g_foregroundProbePosted.store(false, std::memory_order_release);
+            if (!g_stopping)
+            {
+                const ForegroundInfo info = DescribeForeground();
+                ApplyForegroundRefreshOnMessageThread(info.matchIndex, info.root);
+            }
+            continue;
+        }
+
         if (message.message == kReleaseAndQuitMessage)
         {
             ShutdownOnMessageThread();
@@ -3103,9 +3785,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             continue;
         }
 
-        if (message.message == kRestoreBlockingMessage)
+        if (message.message == kRestoreRandomMessage)
         {
-            RetryBlockingRestoreOnMessageThread(
+            RetryRandomRestoreOnMessageThread(
                 static_cast<int>(message.wParam),
                 static_cast<WORD>(message.lParam));
             continue;

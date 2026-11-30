@@ -205,12 +205,20 @@ public static class Interaction
         // The offset is a distance in pixels here, which only holds because the list
         // declares CanContentScroll false in its markup. With item scrolling the same
         // number means a count of rows, and one notch moves a page.
+        var state = new WheelGlideState();
         owner.PreviewMouseWheel += (_, e) =>
         {
             var step = MeasureRowHeight(viewer);
-            var target = viewer.VerticalOffset - Math.Sign(e.Delta) * step;
+            // A fast wheel turn can contain several notches. More importantly,
+            // its next destination must build on the destination already in
+            // flight, rather than on the still-moving visible offset. The old
+            // approach repeatedly aimed at the same row and made a long spin
+            // feel as though the list had fallen behind.
+            var notches = Math.Max(1, Math.Abs(e.Delta) / 120);
+            var origin = state.IsAnimating ? state.TargetOffset : viewer.VerticalOffset;
+            var target = origin - Math.Sign(e.Delta) * notches * step;
 
-            Glide(viewer, target);
+            Glide(viewer, state, target);
 
             // Handled, so the list's own scrolling never runs on top of this one.
             e.Handled = true;
@@ -224,23 +232,28 @@ public static class Interaction
     /// scroll, which is the only way to make a ScrollViewer move gradually: its offset is
     /// read only, so it cannot be animated directly.
     /// </summary>
-    public static void Glide(ScrollViewer viewer, double target)
+    private static void Glide(ScrollViewer viewer, WheelGlideState state, double target)
     {
         var clamped = Math.Max(0, Math.Min(viewer.ScrollableHeight, target));
 
-        if (Math.Abs(clamped - viewer.VerticalOffset) < 0.5)
+        if (Math.Abs(clamped - viewer.VerticalOffset) < 0.5 && !state.IsAnimating)
         {
             return;
         }
 
         var from = viewer.VerticalOffset;
+        state.TargetOffset = clamped;
+        var revision = ++state.Revision;
 
         if (Motion.ReduceMotion)
         {
+            viewer.BeginAnimation(AnimatedOffsetProperty, null);
             viewer.ScrollToVerticalOffset(clamped);
+            state.IsAnimating = false;
             return;
         }
 
+        state.IsAnimating = true;
         viewer.SetValue(IsGlidingProperty, true);
 
         var glide = new DoubleAnimation(from, clamped, TimeSpan.FromMilliseconds(GlideMilliseconds))
@@ -251,12 +264,21 @@ public static class Interaction
 
         glide.Completed += (_, _) =>
         {
+            // BeginAnimation replaces the current clock, but an already queued
+            // completion can still arrive. Only the latest wheel input is
+            // allowed to settle the viewer.
+            if (state.Revision != revision)
+            {
+                return;
+            }
+
             // The property is left at its resting value, so the next glide starts from
             // wherever the list has actually got to.
             viewer.BeginAnimation(AnimatedOffsetProperty, null);
             viewer.SetValue(AnimatedOffsetProperty, 0.0);
             viewer.SetValue(IsGlidingProperty, false);
             viewer.ScrollToVerticalOffset(clamped);
+            state.IsAnimating = false;
         };
 
         viewer.BeginAnimation(AnimatedOffsetProperty, glide);
@@ -293,8 +315,19 @@ public static class Interaction
         return height > 8 ? height : fallback;
     }
 
-    /// <summary>How long one glide takes. Short enough to feel attached to the wheel.</summary>
-    private const int GlideMilliseconds = 180;
+    /// <summary>Short enough for rapid input to stay responsive, yet still visible for one notch.</summary>
+    private const int GlideMilliseconds = 110;
+
+    /// <summary>
+    /// One list's in-flight wheel destination. It is kept per attachment so the
+    /// profile and process lists can never influence each other's scrolling.
+    /// </summary>
+    private sealed class WheelGlideState
+    {
+        public double TargetOffset { get; set; }
+        public int Revision { get; set; }
+        public bool IsAnimating { get; set; }
+    }
 
     /// <summary>
     /// The offset the glide is heading for.
