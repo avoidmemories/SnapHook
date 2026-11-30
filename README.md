@@ -19,7 +19,7 @@
 4. Turn the master switch to **ENABLED**. A profile is active only while its
    matching process owns the foreground window.
 
-The application can be hidden to the notification area; use its tray menu to
+The application can be hidden to the notification area. Use its tray menu to
 enable/disable the engine, return to the window, or exit cleanly.
 
 ## Input methods
@@ -31,23 +31,14 @@ be tried first.
 
 Release preserves the real keyboard stream. Physical key presses and releases
 are delivered to the game normally. When opposite directions overlap, Snaphook
-only injects a release for the older direction; after the newer direction is
+only injects a release for the older direction. After the newer direction is
 released, it injects a press to restore the older one.
 
 - Best default for most games.
-- Real keyboard input reaches the game unchanged; SnapHook only adds the
+- Real keyboard input reaches the game unchanged. SnapHook only adds the
   release and restore events needed for SOCD.
 
-### Hybrid — macro-friendly
-
-Hybrid provides the same release-and-restore SOCD behaviour, but receives physical keyboard events through Windows Raw Input instead of installing a global low-level keyboard hook. This keeps SnapHook out of the hook chain used by AHK, macro pads, accessibility tools, virtual keyboards, and similar applications.
-
-- Use it when macros become unreliable while a SnapHook pair is configured or while one of the pair keys is held.
-- Real key presses still reach the game; SnapHook only adds synthetic events when it needs to release or restore the opposite key.
-- After restoring a key, Hybrid sends a final synthetic key release when you physically release it. This prevents stuck movement if another keyboard hook delays event delivery.
-- It is intended for profiles that need macro compatibility.
-
-### Window — window-message delivery
+### Window — window-message delivery (recommended for faceit / cs2 matchmaking)
 
 Window holds back a managed physical key and delivers its transitions directly
 to the active profile window as keyboard messages. It uses its own key-state
@@ -58,9 +49,71 @@ released.
   normal keyboard stream.
 - It is profile-aware: no game name or window title is hard-coded.
 
+`Window` works while playing through FACEIT.
+
+### Hybrid — macro-friendly
+
+Hybrid provides the same release-and-restore SOCD behaviour, but receives physical keyboard events through Windows Raw Input instead of installing a global low-level keyboard hook. This keeps SnapHook out of the hook chain used by AHK, macro pads, accessibility tools, virtual keyboards, and similar applications.
+
+- Use it when macros become unreliable while a SnapHook pair is configured or while one of the pair keys is held.
+- Real key presses still reach the game. SnapHook only adds synthetic events when it needs to release or restore the opposite key.
+- After restoring a key, Hybrid sends a final synthetic key release when you physically release it. This prevents stuck movement if another keyboard hook delays event delivery.
+- It is intended for profiles that need macro compatibility.
+
+## Timing
+
+The **Timing** button is available for the `Window` method. It contains three
+independent experiments. They do not have to be enabled together. One option,
+or two, may be enough for a particular game and configuration. `Gap` and
+`Overlap` work on official CS2 matchmaking servers. In practice, either one
+enabled by itself can be enough to avoid a kick caused by the input pattern.
+Official servers can change their detection or rules at any time.
+
+You can experiment with the values yourself. The minimum and maximum values
+are inclusive, and a random value is chosen inside that range for each event
+that uses the option.
+
+### Gap
+
+`Gap` creates a short empty interval when a new direction is pressed. The
+chance field controls how often the interval is used: `70%` means that roughly
+seven out of ten eligible new presses receive the delay. When it triggers,
+SnapHook releases the currently active opposing direction first, then waits a
+random time between the configured minimum and maximum milliseconds before
+delivering the new direction. If the new key is released before that time
+expires, its delayed press is cancelled rather than reviving a key that is no
+longer held.
+
+### Overlap
+
+`Overlap` intentionally keeps a short overlap during selected direction
+switches. The new direction is delivered immediately, while the old direction
+is released after a random delay from the configured range. The `Every`
+setting chooses the interval: `5` means every fifth eligible switch uses this
+delayed release. The other switches use the normal immediate release. This
+creates a controlled overlap without delaying every key press.
+
+### Cadence (experimental)
+
+`Cadence` is experimental and should be tested carefully. It places physical
+press and release events into an ordered queue and gives each queued event a
+random delay from the configured millisecond window. A new event is not
+processed until earlier queued events have reached their scheduled time, so
+fast input can be visibly delayed. Keyboard auto-repeat also produces events,
+which can make a large window leave movement active briefly after a key is
+released. For that reason, start with a small range and use it only when you
+understand the trade-off.
+
 ## Compatibility Notes
 
-Snaphook works with many games. Notable popular titles include:
+SnapHook works with many games. Notable popular titles include:
+
+- **Counter-Strike 2** was tested both on community servers and official
+  matchmaking. Community servers usually do not complain when the normal
+  `Window` method is used without any `Timing` functions. Official matchmaking
+  may still kick a player after detecting automated input.
+- **FACEIT** works when using the `Window` input method.
+
 - **Valorant**
 - **Overwatch**
 - **Apex Legends**
@@ -69,9 +122,6 @@ Snaphook works with many games. Notable popular titles include:
 - **Rocket League**
 - **Marvel Rivals**
 - **GTA V Legacy/Enhanced**
-
-- It also works in **Counter-Strike 2** outside official matchmaking. However, official Valve servers may kick players after detecting automated input.
-  - **FACEIT** does not currently block SnapHook from running, but it ignores all of the application's input methods.
 
 ## Building
 
