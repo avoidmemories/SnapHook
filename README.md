@@ -16,11 +16,11 @@
 2. Add a game profile. You can select an executable from disk or choose a
    currently running process.
 3. Open the profile, add one or more key pairs, and choose an input method.
-4. Turn the master switch to **ENABLED**. A profile is active only while its
+4. Turn the master switch to **ACTIVE**. A profile is active only while its
    matching process owns the foreground window.
 
 The application can be hidden to the notification area. Use its tray menu to
-enable/disable the engine, return to the window, or exit cleanly.
+Activate/Deactivate the engine, return to the window, or exit cleanly.
 
 ## Input methods
 
