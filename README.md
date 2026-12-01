@@ -38,7 +38,10 @@ released, it injects a press to restore the older one.
 - Real keyboard input reaches the game unchanged. SnapHook only adds the
   release and restore events needed for SOCD.
 
-### Window — window-message delivery (recommended for faceit / cs2 matchmaking)
+### Window — window-message delivery
+
+This mode was created mainly for Counter-Strike 2 on FACEIT and official
+matchmaking, though it is not limited to them.
 
 Window holds back a managed physical key and delivers its transitions directly
 to the active profile window as keyboard messages. It uses its own key-state
@@ -48,8 +51,6 @@ released.
 - Use it for applications that react to window keyboard messages rather than the
   normal keyboard stream.
 - It is profile-aware: no game name or window title is hard-coded.
-
-`Window` works while playing through FACEIT.
 
 ### Hybrid — macro-friendly
 
