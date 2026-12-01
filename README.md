@@ -111,7 +111,8 @@ SnapHook works with many games. Notable popular titles include:
 - **Counter-Strike 2** was tested both on community servers and official
   matchmaking. Community servers usually do not complain when the normal
   `Window` method is used without any `Timing` functions. Official matchmaking
-  may still kick a player after detecting automated input.
+  may still kick a player after detecting automated input, so enable the
+  `Gap` or `Overlap` mode in the `Timing` tab when playing there.
 - **FACEIT** works when using the `Window` input method.
 
 - **Valorant**
