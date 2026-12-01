@@ -51,6 +51,9 @@ released.
 - Use it for applications that react to window keyboard messages rather than the
   normal keyboard stream.
 - It is profile-aware: no game name or window title is hard-coded.
+- Key pairs that involve `Tab`, `Shift`, `Ctrl` or `Alt` may stop working in the
+  game when used with this method. This is a known limitation of `Window`, use
+  another input method for such pairs.
 
 ### Hybrid — macro-friendly
 
