@@ -1,6 +1,10 @@
 # SnapHook
 
-**SOCD: Snappy Tappy**
+**SOCD: Snappy Tappy** resolves conflicts between two opposing keys, such as
+`A` and `D`. When both are held, the most recently pressed key wins and the older
+one is released automatically, so direction changes are faster and more precise.
+SnapHook adds this to any keyboard and offers several input methods, so it can
+work in many different games.
 
 <p align="center">
   <img src="https://i.imgur.com/BWtwNmN.gif" alt="Preview" width="1000">
