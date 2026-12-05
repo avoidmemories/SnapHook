@@ -120,7 +120,7 @@ SnapHook works with many games. Notable popular titles include:
   matchmaking. Community servers usually do not complain when the normal
   `Window` method is used without any `Timing` functions. Official matchmaking
   may still kick a player after detecting automated input, so enable the
-  `Gap` or `Overlap` mode in the `Timing` tab when playing there.
+  `Gap` and `Overlap` mode in the `Timing` tab when playing there.
 - **FACEIT** works when using the `Window` input method.
 
 - **Valorant**
