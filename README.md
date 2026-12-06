@@ -1,5 +1,7 @@
 # SnapHook
 
+Lightweight Snap Tap tool with multiple input methods for broad game compatibility, custom key presets, and per-game profiles.
+
 **SOCD: Snappy Tappy** resolves conflicts between two opposing keys, such as
 `A` and `D`. When both are held, the most recently pressed key wins and the older
 one is released automatically, so direction changes are faster and more precise.
